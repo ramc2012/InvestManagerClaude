@@ -270,6 +270,7 @@ def get_trading_agent(config: Optional[AgentConfig] = None) -> TradingAgent:
                 reinforcement_alpha=settings.agent_reinforcement_alpha,
                 reinforcement_size_boost_pct=settings.agent_reinforcement_size_boost_pct,
                 telegram_status_interval_minutes=settings.telegram_status_interval_minutes,
+                agent_observation_interval_minutes=settings.agent_observation_interval_minutes,
             )
         _trading_agent = TradingAgent(
             config=config,

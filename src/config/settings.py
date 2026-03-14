@@ -123,6 +123,7 @@ class Settings(BaseSettings):
     telegram_bot_token: str = ""
     telegram_chat_id: str = ""
     telegram_status_interval_minutes: int = Field(default=30, ge=0, le=1440)
+    agent_observation_interval_minutes: int = Field(default=5, ge=1, le=1440)
 
     # --- FX references (for consolidated multi-currency P&L) ---
     usd_inr_reference_rate: float = Field(default=83.0, ge=1.0, le=200.0)

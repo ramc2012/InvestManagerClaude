@@ -147,6 +147,8 @@ class AgentConfig:
     strategy_capital_bucket_enabled: bool = True
     strategy_max_concurrent_positions: int = 4
     telegram_status_interval_minutes: int = 30
+    # How often to emit a rich observation summary (Telegram + UI). Default 5 min.
+    agent_observation_interval_minutes: int = 5
 
 
 @dataclass(frozen=True)
@@ -252,6 +254,12 @@ class TradingAgent:
         self._warmed_symbols: set[str] = set()
         self._stale_data_keys: set[Tuple[str, str]] = set()
         self._circuit_breaker_notified = False
+
+        # Observation window — accumulates what the agent sees + decides between summaries
+        # Each entry: {"symbol", "strategy", "timeframe", "regime", "action", "reason",
+        #              "signal_type", "priority_score", "price", "ts"}
+        self._observation_window: List[Dict[str, Any]] = []
+        self._last_observation_summary_at: Optional[datetime] = None
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -1195,27 +1203,8 @@ class TradingAgent:
                     continue
                 self._circuit_breaker_notified = False
 
-                # Emit thinking summary — sampled every 10 cycles to avoid flooding the bus
-                if self._cycle_count % 10 == 0:
-                    short_name = lambda s: s.split(":")[-1].split("-")[0]
-                    await self.event_bus.emit(AgentEvent(
-                        event_type=AgentEventType.THINKING,
-                        title=f"Cycle {self._cycle_count} Complete",
-                        message=(
-                            f"Scanned {len(active_symbols)} symbols "
-                            f"({', '.join(short_name(s) for s in active_symbols)}). "
-                            f"Open positions: {portfolio.get('position_count', 0)}. "
-                            f"Daily P&L: {self._daily_pnl:+,.0f}. "
-                            f"Next scan in {self.config.scan_interval_seconds}s."
-                        ),
-                        severity="info",
-                        metadata={
-                            "cycle": self._cycle_count,
-                            "pnl": self._daily_pnl,
-                            "active_symbols": active_symbols,
-                            "sessions": sessions,
-                        },
-                    ))
+                # Emit rich observation summary on configurable interval (default 5 min)
+                await self._maybe_emit_observation_summary(active_symbols, portfolio, sessions)
 
                 await self._maybe_emit_periodic_summary()
                 self._latency_tracker.record(
@@ -1408,6 +1397,16 @@ class TradingAgent:
                                 "regime": regime_meta,
                             },
                         ))
+                        self._observation_window.append({
+                            "symbol": short_name, "strategy": strat_name,
+                            "timeframe": tf_label, "signal_type": signal.signal_type.value,
+                            "regime": regime_meta.get("regime", "?"),
+                            "action": "FILTERED",
+                            "reason": f"priority {priority_score:.1f} < threshold {priority_threshold:.1f}",
+                            "priority_score": round(priority_score, 2),
+                            "price": round(ltp, 2),
+                            "ts": datetime.now(tz=IST).strftime("%H:%M"),
+                        })
                         continue
 
                     candidate_signals.append(
@@ -1420,6 +1419,16 @@ class TradingAgent:
                             "df": df,
                         }
                     )
+                    self._observation_window.append({
+                        "symbol": short_name, "strategy": strat_name,
+                        "timeframe": tf_label, "signal_type": signal.signal_type.value,
+                        "regime": regime_meta.get("regime", "?"),
+                        "action": "CANDIDATE",
+                        "reason": f"priority {priority_score:.1f} ≥ threshold {priority_threshold:.1f}",
+                        "priority_score": round(priority_score, 2),
+                        "price": round(ltp, 2),
+                        "ts": datetime.now(tz=IST).strftime("%H:%M"),
+                    })
 
         if candidate_signals:
             candidate_signals.sort(
@@ -2416,6 +2425,19 @@ class TradingAgent:
                 self._market_trade_counts[execution_market] = self._market_trade_counts.get(execution_market, 0) + 1
                 fill_price = float(executed_order.fill_price or entry_price)
                 order_id = executed_order.order_id or ""
+
+                # Record trade in observation window for 5-min summary
+                self._observation_window.append({
+                    "symbol": short_name, "strategy": strat_name,
+                    "timeframe": str(execution_timeframe or self.config.timeframe),
+                    "signal_type": signal.signal_type.value,
+                    "regime": signal.metadata.get("market_regime", {}).get("regime", "?") if isinstance(signal.metadata, dict) else "?",
+                    "action": "TRADED",
+                    "reason": f"{side.name} {quantity}x @ {fill_price:,.2f} SL:{sl_price:,.2f} T:{target_price:,.2f}",
+                    "priority_score": signal.metadata.get("trade_priority_score", 0) if isinstance(signal.metadata, dict) else 0,
+                    "price": round(fill_price, 2),
+                    "ts": datetime.now(tz=IST).strftime("%H:%M"),
+                })
 
                 await self.event_bus.emit(AgentEvent(
                     event_type=AgentEventType.ORDER_PLACED,
@@ -5863,6 +5885,185 @@ class TradingAgent:
 
         await self._emit_status_summary(reason="periodic")
         self._last_periodic_summary_at = now
+
+    async def _maybe_emit_observation_summary(
+        self,
+        active_symbols: List[str],
+        portfolio: Dict[str, Any],
+        sessions: Dict[str, bool],
+    ) -> None:
+        """Emit a rich observation summary on the configured interval (default 5 min).
+
+        Describes what the agent saw this window, what it decided and why,
+        plus current positions and P&L.  Pushed to both the UI event bus
+        and Telegram.
+        """
+        interval_minutes = max(int(self.config.agent_observation_interval_minutes), 1)
+        now = datetime.now(tz=IST)
+        if (
+            self._last_observation_summary_at is not None
+            and (now - self._last_observation_summary_at) < timedelta(minutes=interval_minutes)
+        ):
+            return
+
+        window = list(self._observation_window)
+        self._observation_window.clear()
+        self._last_observation_summary_at = now
+
+        msg = self._build_observation_summary_message(
+            window=window,
+            active_symbols=active_symbols,
+            portfolio=portfolio,
+            sessions=sessions,
+            interval_minutes=interval_minutes,
+        )
+
+        positions = int(portfolio.get("position_count", 0))
+        pnl = float(portfolio.get("total_pnl", 0.0))
+
+        await self.event_bus.emit(AgentEvent(
+            event_type=AgentEventType.THINKING,
+            title=f"Agent Observation — {now.strftime('%H:%M IST')}",
+            message=msg,
+            severity="success" if pnl >= 0 else "warning",
+            metadata={
+                "cycle": self._cycle_count,
+                "window_minutes": interval_minutes,
+                "observations": len(window),
+                "trades_in_window": sum(1 for o in window if o["action"] == "TRADED"),
+                "candidates_in_window": sum(1 for o in window if o["action"] == "CANDIDATE"),
+                "filtered_in_window": sum(1 for o in window if o["action"] == "FILTERED"),
+                "active_symbols": len(active_symbols),
+                "positions": positions,
+                "total_pnl": round(pnl, 2),
+                "daily_pnl": round(self._daily_pnl, 2),
+                "sessions": sessions,
+                "active_sessions": list(self._active_sessions),
+            },
+        ))
+
+    def _build_observation_summary_message(
+        self,
+        window: List[Dict[str, Any]],
+        active_symbols: List[str],
+        portfolio: Dict[str, Any],
+        sessions: Dict[str, bool],
+        interval_minutes: int,
+    ) -> str:
+        """Build the rich observation summary text for Telegram + UI.
+
+        Covers:
+        1. What the agent is watching (sessions, symbol count)
+        2. What it saw (signals generated, regimes detected)
+        3. What it decided and why (traded, filtered, deferred)
+        4. Current positions and P&L
+        """
+        now_str = datetime.now(tz=IST).strftime("%H:%M IST")
+        session_str = " | ".join(self._active_sessions) or "NONE"
+        pnl_total = float(portfolio.get("total_pnl", 0.0))
+        unrealized = float(portfolio.get("total_unrealized_pnl", 0.0))
+        realized = float(portfolio.get("realized_pnl", 0.0))
+        positions = int(portfolio.get("position_count", 0))
+        mode = "PAPER" if self.config.paper_mode else "LIVE"
+
+        # --- Categorise observations ---
+        traded = [o for o in window if o["action"] == "TRADED"]
+        candidates = [o for o in window if o["action"] == "CANDIDATE"]
+        filtered = [o for o in window if o["action"] == "FILTERED"]
+
+        lines: List[str] = []
+
+        # Header
+        lines.append(
+            f"🤖 *Agent Observation* ({interval_minutes}m window ending {now_str})"
+        )
+        lines.append(
+            f"State: *{self.state.value.upper()}* | Mode: *{mode}* | "
+            f"Cycle: {self._cycle_count} | Sessions: *{session_str}*"
+        )
+        lines.append(
+            f"Watching *{len(active_symbols)}* symbols | "
+            f"Strategies: {', '.join(self.config.strategies[:4])}"
+            + (" +" + str(len(self.config.strategies) - 4) + " more" if len(self.config.strategies) > 4 else "")
+        )
+        lines.append("")
+
+        # What it saw
+        lines.append(f"📊 *What the agent saw this window:*")
+        if not window:
+            lines.append("  No actionable setups evaluated — market likely ranging or outside session.")
+        else:
+            # Unique regimes
+            regimes = list(dict.fromkeys(o["regime"] for o in window if o["regime"] != "?"))
+            regime_str = ", ".join(regimes[:4]) or "mixed"
+            lines.append(f"  {len(window)} setups evaluated across *{len(set(o['symbol'] for o in window))}* symbols")
+            lines.append(f"  Regimes detected: *{regime_str}*")
+
+            # Signals by type
+            buys = sum(1 for o in window if o["signal_type"] == "BUY")
+            sells = sum(1 for o in window if o["signal_type"] == "SELL")
+            lines.append(f"  BUY setups: {buys} | SELL setups: {sells}")
+
+            # Top strategies active
+            strat_counts: Dict[str, int] = {}
+            for o in window:
+                strat_counts[o["strategy"]] = strat_counts.get(o["strategy"], 0) + 1
+            top_strats = sorted(strat_counts.items(), key=lambda x: -x[1])[:3]
+            lines.append(f"  Active strategies: " + ", ".join(f"{s}({n})" for s, n in top_strats))
+        lines.append("")
+
+        # What it decided
+        lines.append(f"⚡ *Decisions made:*")
+        if traded:
+            lines.append(f"  ✅ *TRADED* ({len(traded)}x):")
+            for o in traded[:4]:
+                lines.append(
+                    f"    {o['ts']} | {o['symbol']} {o['signal_type']} | {o['strategy']} ({o['timeframe']}) | "
+                    f"{o['reason']}"
+                )
+            if len(traded) > 4:
+                lines.append(f"    ... +{len(traded) - 4} more")
+        else:
+            lines.append("  ✅ No trades placed this window.")
+
+        if candidates:
+            lines.append(f"  🔍 *Candidates queued* ({len(candidates)}x) — awaiting cycle processing:")
+            for o in candidates[:3]:
+                lines.append(
+                    f"    {o['ts']} | {o['symbol']} {o['signal_type']} | {o['strategy']} | "
+                    f"priority {o['priority_score']}"
+                )
+        if filtered:
+            lines.append(f"  ⏭ *Filtered out* ({len(filtered)}x) — did not meet threshold:")
+            # Group by reason pattern
+            reason_groups: Dict[str, int] = {}
+            for o in filtered:
+                key = o["strategy"] + " " + o["regime"]
+                reason_groups[key] = reason_groups.get(key, 0) + 1
+            for key, count in list(reason_groups.items())[:3]:
+                lines.append(f"    {key}: {count}x skipped")
+        lines.append("")
+
+        # Positions and P&L
+        lines.append(f"💼 *Positions & P&L:*")
+        lines.append(
+            f"  Open: {positions} | Realized: {realized:+,.0f} | "
+            f"Unrealized: {unrealized:+,.0f} | Total: {pnl_total:+,.0f}"
+        )
+        if positions > 0:
+            pos_summary = self.position_manager.format_position_summary(max_items=4)
+            if pos_summary and pos_summary.strip():
+                for line in pos_summary.strip().split("\n")[:5]:
+                    lines.append(f"  {line}")
+
+        lines.append("")
+        lines.append(
+            f"📡 Signals: {self._total_signals} | Trades: {self._total_trades} | "
+            f"Daily P&L: {self._daily_pnl:+,.0f} | "
+            f"Next obs: {now_str} +{interval_minutes}m"
+        )
+
+        return "\n".join(lines)
 
     async def _emit_status_summary(self, reason: str = "periodic") -> None:
         """Emit a compact trade/position status summary event."""
