@@ -115,7 +115,7 @@ export function useSaveTelegramConfig() {
   return useMutation<
     TelegramConfig,
     Error,
-    { enabled?: boolean; bot_token?: string; chat_id?: string; status_interval_minutes?: number }
+    { enabled?: boolean; bot_token?: string; chat_id?: string; status_interval_minutes?: number; observation_interval_minutes?: number }
   >({
     mutationFn: (payload) => apiPost<TelegramConfig>('/auth/telegram', payload),
     onSuccess: () => {

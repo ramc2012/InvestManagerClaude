@@ -104,6 +104,9 @@ services:
       # --- NATS (execution lane event bus) ---
       NATS_URL: nats://nats:4222
       NATS_ENABLED: "true"
+      NATS_STREAM_PREFIX: "exec"
+      # Phase 3 — observation summary interval (minutes, user configurable via Settings UI)
+      AGENT_OBSERVATION_INTERVAL_MINUTES: "5"
       # --- App ---
       APP_ENV: ${APP_ENV:-development}
       APP_DEBUG: ${APP_DEBUG:-false}

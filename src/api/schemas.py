@@ -471,6 +471,7 @@ class TelegramConfigRequest(BaseModel):
     bot_token: Optional[str] = None
     chat_id: Optional[str] = None
     status_interval_minutes: Optional[int] = Field(default=None, ge=0, le=1440)
+    observation_interval_minutes: Optional[int] = Field(default=None, ge=1, le=1440)
 
 
 class TelegramConfigResponse(BaseModel):
@@ -482,6 +483,7 @@ class TelegramConfigResponse(BaseModel):
     chat_configured: bool = False
     active: bool = False
     status_interval_minutes: int = 30
+    observation_interval_minutes: int = 5
     last_error: Optional[str] = None
 
 

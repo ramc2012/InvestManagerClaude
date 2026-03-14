@@ -13,7 +13,9 @@ from src.agent.trading_agent import AgentConfig, TradingAgent
 from src.database.connection import get_session_factory
 from src.data.live.tick_aggregator import RealTimeAggregator
 from src.data.ohlc_cache import OHLCCache, get_ohlc_cache as _get_cache
+from src.data.live.tick_stream import TickStreamBroker
 from src.data.runtime_manager import RuntimeManager
+from src.streaming.execution_event_publisher import ExecutionEventPublisher
 from src.execution.order_manager import OrderManager
 from src.execution.position_manager import PositionManager
 from src.execution.strategy_executor import StrategyExecutor
@@ -25,6 +27,12 @@ from src.risk.risk_manager import RiskConfig, RiskManager
 from src.config.settings import get_settings
 from src.watchlist.instrument_registry_service import InstrumentRegistryService
 
+
+# =========================================================================
+# Phase 3 — Execution Event Publisher
+# =========================================================================
+_candle_broker: Optional[TickStreamBroker] = None
+_execution_event_publisher: Optional[ExecutionEventPublisher] = None
 
 # =========================================================================
 # Database Dependency
@@ -348,6 +356,70 @@ def reset_fyers_client() -> None:
     _runtime_manager = None
 
 
+def get_candle_broker() -> TickStreamBroker:
+    """Return the singleton TickStreamBroker that receives bar-close events.
+
+    The aggregator pushes bar-close data into this broker via a callback so
+    the ExecutionEventPublisher can subscribe to it like any tick stream.
+    """
+    global _candle_broker
+    if _candle_broker is None:
+        import asyncio as _asyncio
+        _candle_broker = TickStreamBroker()
+        # Bind running event loop so publish() uses call_soon_threadsafe correctly.
+        try:
+            _candle_broker.bind_loop(_asyncio.get_event_loop())
+        except Exception:
+            pass
+        # Wire the aggregator bar-close callback -> candle broker.
+        try:
+            agg = get_tick_aggregator()
+
+            def _bar_close_cb(symbol: str, timeframe: int, bar: dict) -> None:
+                # TickStreamBroker.publish() takes a single dict with symbol inside.
+                tick = {
+                    "symbol": symbol,
+                    "timeframe": str(timeframe),
+                    "timestamp": bar.get("timestamp") or bar.get("ts"),
+                    "open":   float(bar.get("open", 0) or 0),
+                    "high":   float(bar.get("high", 0) or 0),
+                    "low":    float(bar.get("low", 0) or 0),
+                    "close":  float(bar.get("close", 0) or 0),
+                    "volume": int(bar.get("volume", 0) or 0),
+                }
+                # publish() uses call_soon_threadsafe internally if loop is bound.
+                try:
+                    _candle_broker.publish(tick)  # type: ignore[union-attr]
+                except Exception:
+                    pass
+
+            agg.add_bar_close_callback(_bar_close_cb)
+        except Exception:
+            pass  # aggregator not yet started — callback wired lazily when it starts
+    return _candle_broker
+
+
+def get_execution_event_publisher() -> ExecutionEventPublisher:
+    """Return the singleton ExecutionEventPublisher (Phase 3)."""
+    global _execution_event_publisher
+    if _execution_event_publisher is None:
+        settings = get_settings()
+        _execution_event_publisher = ExecutionEventPublisher(
+            settings=settings,
+            agent_event_bus=get_agent_event_bus(),
+            tick_broker=get_runtime_manager().broker,
+            candle_broker=get_candle_broker(),
+        )
+    return _execution_event_publisher
+
+
+def reset_execution_event_publisher() -> None:
+    """Reset the publisher singleton (called on lifespan shutdown)."""
+    global _execution_event_publisher, _candle_broker
+    _execution_event_publisher = None
+    _candle_broker = None
+
+
 def reset_managers() -> None:
     """Reset all manager singletons to None (for testing)."""
     global _order_manager, _position_manager, _strategy_executor
@@ -368,3 +440,5 @@ def reset_managers() -> None:
     _trading_agent = None
     _telegram_notifier = None
     _fractal_scan_notifier = None
+    _candle_broker = None
+    _execution_event_publisher = None

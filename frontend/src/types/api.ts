@@ -421,6 +421,7 @@ export interface TelegramConfig {
   chat_configured: boolean;
   active: boolean;
   status_interval_minutes: number;
+  observation_interval_minutes: number;
   last_error?: string | null;
 }
 

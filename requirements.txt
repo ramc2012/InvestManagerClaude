@@ -50,3 +50,6 @@ python-dateutil>=2.8.2
 pytz>=2024.1
 orjson>=3.9.0
 cryptography>=42.0.0  # For encrypted PIN storage
+
+# Phase 3 — event backbone
+nats-py>=2.6.0

@@ -63,6 +63,7 @@ def _build_telegram_config_response() -> TelegramConfigResponse:
     bot = str(settings.telegram_bot_token or "").strip()
     chat = str(settings.telegram_chat_id or "").strip()
     interval = settings.telegram_status_interval_minutes
+    obs_interval = settings.agent_observation_interval_minutes
     return TelegramConfigResponse(
         configured=bool(bot and chat),
         enabled=bool(settings.telegram_enabled),
@@ -70,6 +71,7 @@ def _build_telegram_config_response() -> TelegramConfigResponse:
         chat_configured=bool(chat),
         active=bool(bot and chat and settings.telegram_enabled and notifier.is_running),
         status_interval_minutes=max(int(interval if interval is not None else 30), 0),
+        observation_interval_minutes=max(int(obs_interval if obs_interval is not None else 5), 1),
         last_error=notifier.last_error,
     )
 
@@ -330,6 +332,8 @@ async def save_telegram_config(body: TelegramConfigRequest) -> TelegramConfigRes
     existing_enabled = bool(current_settings.telegram_enabled)
     current_interval = current_settings.telegram_status_interval_minutes
     existing_interval = int(current_interval if current_interval is not None else 30)
+    current_obs = current_settings.agent_observation_interval_minutes
+    existing_observation = int(current_obs if current_obs is not None else 5)
     next_enabled = (
         existing_enabled
         if "enabled" not in provided_fields or body.enabled is None
@@ -350,12 +354,18 @@ async def save_telegram_config(body: TelegramConfigRequest) -> TelegramConfigRes
         if "status_interval_minutes" not in provided_fields or body.status_interval_minutes is None
         else max(int(body.status_interval_minutes), 0)
     )
+    next_observation = (
+        existing_observation
+        if "observation_interval_minutes" not in provided_fields or body.observation_interval_minutes is None
+        else max(int(body.observation_interval_minutes), 1)
+    )
 
     updates = {
         "TELEGRAM_ENABLED": "true" if next_enabled else "false",
         "TELEGRAM_BOT_TOKEN": next_bot,
         "TELEGRAM_CHAT_ID": next_chat,
         "TELEGRAM_STATUS_INTERVAL_MINUTES": str(next_interval),
+        "AGENT_OBSERVATION_INTERVAL_MINUTES": str(next_observation),
     }
     success = _get_env_manager().update_env(updates, create_backup=True)
     if not success:
@@ -373,6 +383,15 @@ async def save_telegram_config(body: TelegramConfigRequest) -> TelegramConfigRes
 
     get_settings.cache_clear()
     reset_telegram_notifier()
+
+    # Hot-patch running agent so new observation interval takes effect immediately
+    # without a full agent restart (no trade disruption).
+    try:
+        from src.api.dependencies import _trading_agent  # noqa: PLC0415
+        if _trading_agent is not None and hasattr(_trading_agent, "config"):
+            _trading_agent.config.agent_observation_interval_minutes = next_observation
+    except Exception:
+        pass
 
     # Start notifier immediately so lifecycle and future agent events are delivered
     # without requiring a backend restart or active agent loop at this moment.

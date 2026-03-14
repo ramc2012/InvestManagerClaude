@@ -10,12 +10,14 @@ from fastapi.middleware.cors import CORSMiddleware
 from datetime import datetime, timedelta, timezone
 
 from src.api.dependencies import (
+    get_execution_event_publisher,
     get_fractal_scan_notifier,
     get_fyers_client,
     get_runtime_manager,
     get_telegram_notifier,
     get_tick_aggregator,
     get_trading_agent,
+    reset_execution_event_publisher,
 )
 from src.api.routes.backtest import router as backtest_router
 from src.api.routes.market_data import router as market_data_router
@@ -185,6 +187,21 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     # Start real-time tick aggregator (footprint/orderflow)
     aggregator = get_tick_aggregator()
     asyncio.create_task(aggregator.start())
+
+    # Phase 3: Start execution event publisher (NATS JetStream fan-out).
+    # get_candle_broker() wires the aggregator bar-close callback at creation time
+    # so bar events start flowing immediately once the aggregator is running.
+    async def _start_event_publisher() -> None:
+        await asyncio.sleep(1)   # let aggregator begin before subscribing
+        try:
+            publisher = get_execution_event_publisher()
+            await publisher.start()
+            app.state.execution_event_publisher = publisher
+            logger.info("execution_event_publisher_ready")
+        except Exception as exc:
+            logger.error("execution_event_publisher_start_failed", error=str(exc))
+
+    asyncio.create_task(_start_event_publisher())
     notifier = get_telegram_notifier()
     if notifier.is_configured:
         asyncio.create_task(notifier.start())
@@ -293,6 +310,14 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
 
     try:
         await fractal_scan_notifier.stop()
+    except Exception:
+        pass
+
+    try:
+        publisher = getattr(app.state, "execution_event_publisher", None)
+        if publisher is not None:
+            await publisher.stop()
+        reset_execution_event_publisher()
     except Exception:
         pass
 

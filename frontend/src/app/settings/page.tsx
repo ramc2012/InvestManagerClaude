@@ -24,6 +24,7 @@ function SettingsContent() {
   const [telegramBotToken, setTelegramBotToken] = useState('');
   const [telegramChatId, setTelegramChatId] = useState('');
   const [telegramInterval, setTelegramInterval] = useState(30);
+  const [observationInterval, setObservationInterval] = useState(5);
   const [telegramEnabled, setTelegramEnabled] = useState(true);
   const [telegramDialogOpen, setTelegramDialogOpen] = useState(false);
 
@@ -35,9 +36,10 @@ function SettingsContent() {
   };
 
   const handleSaveTelegram = () => {
-    const payload: { enabled: boolean; bot_token?: string; chat_id?: string; status_interval_minutes: number } = {
+    const payload: { enabled: boolean; bot_token?: string; chat_id?: string; status_interval_minutes: number; observation_interval_minutes: number } = {
       enabled: telegramEnabled,
       status_interval_minutes: Math.max(0, telegramInterval),
+      observation_interval_minutes: Math.max(1, observationInterval),
     };
     const trimmedChatId = telegramChatId.trim();
     if (trimmedBotToken) payload.bot_token = trimmedBotToken;
@@ -53,6 +55,7 @@ function SettingsContent() {
       bot_token: '',
       chat_id: '',
       status_interval_minutes: Math.max(0, telegramInterval),
+      observation_interval_minutes: Math.max(1, observationInterval),
     });
   };
 
@@ -64,6 +67,7 @@ function SettingsContent() {
   const handleOpenTelegramDialog = () => {
     setTelegramEnabled(telegramConfig?.enabled ?? true);
     setTelegramInterval(telegramConfig?.status_interval_minutes ?? 30);
+    setObservationInterval(telegramConfig?.observation_interval_minutes ?? 5);
     setTelegramDialogOpen(true);
   };
 
@@ -114,7 +118,10 @@ function SettingsContent() {
             Alerts: {telegramConfig?.enabled ? 'On' : 'Off'}
           </span>
           <span className="text-slate-500">
-            Interval: {telegramConfig?.status_interval_minutes ?? telegramInterval} min
+            Status interval: {telegramConfig?.status_interval_minutes ?? telegramInterval} min
+          </span>
+          <span className="text-slate-500">
+            Observation: {telegramConfig?.observation_interval_minutes ?? observationInterval} min
           </span>
           {telegramConfig?.last_error && (
             <span className="text-red-400">
@@ -335,11 +342,19 @@ function SettingsContent() {
                     onChange={(e) => setTelegramInterval(Number(e.target.value))}
                     className="w-full rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-sm text-slate-200"
                   />
+                  <p className="mt-1 text-[11px] text-slate-500">How often to push periodic status summaries (0 = off).</p>
                 </div>
-                <div className="flex items-end">
-                  <p className="text-xs text-slate-500">
-                    Current: {telegramConfig?.configured ? 'Configured' : 'Not configured'} · Alerts {telegramEnabled ? 'enabled' : 'disabled'}
-                  </p>
+                <div>
+                  <label className="mb-1 block text-xs text-slate-400">Observation Interval (minutes)</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={1440}
+                    value={observationInterval}
+                    onChange={(e) => setObservationInterval(Number(e.target.value))}
+                    className="w-full rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-sm text-slate-200"
+                  />
+                  <p className="mt-1 text-[11px] text-slate-500">How often the agent emits its &quot;what I saw&amp;decided&quot; summary. Default: 5 min.</p>
                 </div>
               </div>
             </div>
