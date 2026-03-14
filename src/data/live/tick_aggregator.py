@@ -14,7 +14,7 @@ import asyncio
 import math
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, Callable
 
 from src.config.market_hours import IST
 from src.utils.logger import get_logger
@@ -163,6 +163,10 @@ class RealTimeAggregator:
         self._persist_batch_size = 1000
         self._persist_interval_seconds = 3.0
         self._session_factory: Any | None = None
+        # Bar-close callbacks for ExecutionEngine SymbolActors.
+        # Signature: cb(symbol: str, bar_minutes: int, bar_dict: dict) -> None
+        # Called synchronously at bar rotation — must be O(1), no I/O.
+        self._bar_close_callbacks: list[Callable[[str, int, dict], None]] = []
 
     # ─── Lifecycle ──────────────────────────────────────────────────────────
 
@@ -220,6 +224,24 @@ class RealTimeAggregator:
             return False
         self._process_tick(latest)
         return True
+
+    def add_bar_close_callback(
+        self, cb: Callable[[str, int, dict], None]
+    ) -> None:
+        """Register a synchronous bar-close callback for ExecutionEngine actors.
+
+        The callback is invoked with (symbol, bar_minutes, bar_dict) at the
+        moment a bar rotates.  Must be fast and non-blocking (no I/O, no awaits).
+        """
+        self._bar_close_callbacks.append(cb)
+
+    def remove_bar_close_callback(
+        self, cb: Callable[[str, int, dict], None]
+    ) -> None:
+        try:
+            self._bar_close_callbacks.remove(cb)
+        except ValueError:
+            pass
 
     # ─── Internal ────────────────────────────────────────────────────────────
 
@@ -281,6 +303,12 @@ class RealTimeAggregator:
                 hist.append(completed)
                 if len(hist) > 200:
                     self._history[(symbol, bm)] = hist[-200:]
+                # Notify SymbolActors — synchronous, zero-allocation, O(1) per actor
+                for cb in self._bar_close_callbacks:
+                    try:
+                        cb(symbol, bm, completed)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.error("bar_close_callback_error", error=str(exc))
                 bar = self._create_bar(symbol, bm)
 
             if vol_delta > 0 or bar.open is None:

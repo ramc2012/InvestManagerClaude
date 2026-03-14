@@ -1,0 +1,219 @@
+# InvestManagerClaude — Sub-second execution lane build
+# Ports offset from the original codex stack (8000→8001, 3000→3001, 5432→5433, 6379→6380)
+# Run: docker compose -f docker-compose.investmanager.yml up --build -d
+
+services:
+  # ---------------------------------------------------------------------------
+  # TimescaleDB — time-series OHLC, tick, options data
+  # ---------------------------------------------------------------------------
+  timescaledb:
+    image: timescale/timescaledb:latest-pg15
+    container_name: InvestManagerClaude-db
+    restart: unless-stopped
+    ports:
+      - "5433:5432"
+    environment:
+      POSTGRES_DB: ${DB_NAME:-investmanager}
+      POSTGRES_USER: ${DB_USER:-trader}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-change_me_in_production}
+    volumes:
+      - investmanager_db_data:/var/lib/postgresql/data
+      - ./docker/init-db:/docker-entrypoint-initdb.d
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-trader} -d ${DB_NAME:-investmanager}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - investmanager-network
+
+  # ---------------------------------------------------------------------------
+  # Redis — cache + auth token store + pub/sub
+  # ---------------------------------------------------------------------------
+  redis:
+    image: redis:7-alpine
+    container_name: InvestManagerClaude-redis
+    restart: unless-stopped
+    ports:
+      - "6380:6379"
+    command: >
+      redis-server
+      --appendonly yes
+      --maxmemory 512mb
+      --maxmemory-policy allkeys-lru
+    volumes:
+      - investmanager_redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - investmanager-network
+
+  # ---------------------------------------------------------------------------
+  # NATS + JetStream — execution lane event bus
+  # exec.ticks.{symbol}         → raw tick feed
+  # exec.bars.{symbol}.{mins}   → bar-close events
+  # exec.signals.{symbol}       → strategy signals
+  # exec.orders.*               → order intents + acks
+  # exec.latency                → p50/p99 telemetry
+  # ---------------------------------------------------------------------------
+  nats:
+    image: nats:2.10-alpine
+    container_name: InvestManagerClaude-nats
+    restart: unless-stopped
+    ports:
+      - "4222:4222"    # client connections
+      - "8222:8222"    # HTTP monitoring
+    command: >
+      -js
+      -m 8222
+      --store_dir /data
+      --max_payload 8MB
+    volumes:
+      - investmanager_nats_data:/data
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8222/healthz"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - investmanager-network
+
+  # ---------------------------------------------------------------------------
+  # Backend API (FastAPI + Uvicorn)
+  # Includes: ExecutionEngine, SymbolActors, LatencyTracker, AsyncOrderGateway
+  # ---------------------------------------------------------------------------
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: InvestManagerClaude-backend
+    restart: unless-stopped
+    ports:
+      - "8001:8000"
+    environment:
+      # --- Database ---
+      DB_HOST: timescaledb
+      DB_PORT: 5432
+      DB_NAME: ${DB_NAME:-investmanager}
+      DB_USER: ${DB_USER:-trader}
+      DB_PASSWORD: ${DB_PASSWORD:-change_me_in_production}
+      # --- Redis ---
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      REDIS_DB: 0
+      REDIS_PASSWORD: ""
+      # --- NATS (execution lane event bus) ---
+      NATS_URL: nats://nats:4222
+      NATS_ENABLED: "true"
+      # --- App ---
+      APP_ENV: ${APP_ENV:-development}
+      APP_DEBUG: ${APP_DEBUG:-false}
+      APP_HOST: "0.0.0.0"
+      APP_PORT: 8000
+      APP_LOG_LEVEL: ${APP_LOG_LEVEL:-INFO}
+      SECRET_KEY: ${SECRET_KEY:-investmanager_dev_secret}
+      # --- Trading ---
+      TRADING_MODE: ${TRADING_MODE:-paper}
+      AGENT_AUTO_START: "true"
+      MAX_DAILY_LOSS_PCT: ${MAX_DAILY_LOSS_PCT:-2.0}
+      MAX_POSITION_SIZE_PCT: ${MAX_POSITION_SIZE_PCT:-25.0}
+      MAX_CONCENTRATION_PCT: ${MAX_CONCENTRATION_PCT:-30.0}
+      MAX_OPEN_POSITIONS: ${MAX_OPEN_POSITIONS:-6}
+      MAX_TRADE_RISK_PCT: ${MAX_TRADE_RISK_PCT:-0.5}
+      AGENT_DEFAULT_TIMEFRAME: ${AGENT_DEFAULT_TIMEFRAME:-5}
+      AGENT_EXECUTION_TIMEFRAMES: ${AGENT_EXECUTION_TIMEFRAMES:-3,5,15}
+      AGENT_REFERENCE_TIMEFRAMES: ${AGENT_REFERENCE_TIMEFRAMES:-60,D}
+      AGENT_LIBERAL_BOOTSTRAP_ENABLED: ${AGENT_LIBERAL_BOOTSTRAP_ENABLED:-true}
+      AGENT_BOOTSTRAP_CYCLES: ${AGENT_BOOTSTRAP_CYCLES:-300}
+      AGENT_BOOTSTRAP_SIZE_MULTIPLIER: ${AGENT_BOOTSTRAP_SIZE_MULTIPLIER:-2.0}
+      AGENT_BOOTSTRAP_MAX_CONCENTRATION_PCT: ${AGENT_BOOTSTRAP_MAX_CONCENTRATION_PCT:-100.0}
+      AGENT_BOOTSTRAP_MAX_OPEN_POSITIONS: ${AGENT_BOOTSTRAP_MAX_OPEN_POSITIONS:-20}
+      AGENT_BOOTSTRAP_RISK_PER_TRADE_PCT: ${AGENT_BOOTSTRAP_RISK_PER_TRADE_PCT:-2.0}
+      AGENT_OPTION_TIME_EXIT_MINUTES: ${AGENT_OPTION_TIME_EXIT_MINUTES:-30}
+      AGENT_OPTION_DEFAULT_STOP_LOSS_PCT: ${AGENT_OPTION_DEFAULT_STOP_LOSS_PCT:-10.0}
+      AGENT_OPTION_DEFAULT_TARGET_PCT: ${AGENT_OPTION_DEFAULT_TARGET_PCT:-18.0}
+      AGENT_REINFORCEMENT_ENABLED: ${AGENT_REINFORCEMENT_ENABLED:-true}
+      AGENT_REINFORCEMENT_ALPHA: ${AGENT_REINFORCEMENT_ALPHA:-0.2}
+      AGENT_REINFORCEMENT_SIZE_BOOST_PCT: ${AGENT_REINFORCEMENT_SIZE_BOOST_PCT:-60.0}
+      AGENT_TRADE_NSE_WHEN_OPEN: ${AGENT_TRADE_NSE_WHEN_OPEN:-true}
+      AGENT_TRADE_US_WHEN_OPEN: ${AGENT_TRADE_US_WHEN_OPEN:-true}
+      AGENT_TRADE_US_OPTIONS: ${AGENT_TRADE_US_OPTIONS:-true}
+      AGENT_TRADE_CRYPTO_24X7: ${AGENT_TRADE_CRYPTO_24X7:-true}
+      TELEGRAM_STATUS_INTERVAL_MINUTES: ${TELEGRAM_STATUS_INTERVAL_MINUTES:-30}
+      USD_INR_REFERENCE_RATE: ${USD_INR_REFERENCE_RATE:-83.0}
+      DATA_DIR: /app/data
+      # --- Execution engine (Phase 1 — crypto pilot) ---
+      EXECUTION_ENGINE_ENABLED: "true"
+      EXECUTION_ENGINE_CRYPTO_ONLY: "true"
+      EXECUTION_ENGINE_BAR_RESOLUTIONS: "1,3,5,15"
+      EXECUTION_ENGINE_HISTORY_BARS: "500"
+    volumes:
+      - ./.env:/app/.env
+      - ./.fyers_token.json:/app/.fyers_token.json
+      - investmanager_agent_data:/app/data
+    depends_on:
+      timescaledb:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      nats:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/api/v1/health"]
+      interval: 30s
+      timeout: 10s
+      start_period: 30s
+      retries: 3
+    networks:
+      - investmanager-network
+
+  # ---------------------------------------------------------------------------
+  # Frontend (Next.js Dashboard)
+  # ---------------------------------------------------------------------------
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        API_HOST: backend
+        NEXT_PUBLIC_API_URL: /api/v1
+        NEXT_PUBLIC_WS_URL: ws://localhost:8001/api/v1
+        NEXT_PUBLIC_APP_NAME_BASE: "INVEST MANAGER"
+        NEXT_PUBLIC_APP_INSTANCE_LABEL: "CLAUDE"
+    container_name: InvestManagerClaude-frontend
+    restart: unless-stopped
+    ports:
+      - "3001:3000"
+    environment:
+      API_HOST: backend
+      NEXT_PUBLIC_API_URL: /api/v1
+      NEXT_PUBLIC_APP_NAME_BASE: "INVEST MANAGER"
+      NEXT_PUBLIC_APP_INSTANCE_LABEL: "CLAUDE"
+    depends_on:
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "require('http').get('http://localhost:3000', (r) => { process.exit(r.statusCode === 200 ? 0 : 1) }).on('error', () => process.exit(1))"]
+      interval: 15s
+      timeout: 10s
+      start_period: 20s
+      retries: 3
+    networks:
+      - investmanager-network
+
+volumes:
+  investmanager_db_data:
+    driver: local
+  investmanager_redis_data:
+    driver: local
+  investmanager_nats_data:
+    driver: local
+  investmanager_agent_data:
+    driver: local
+
+networks:
+  investmanager-network:
+    driver: bridge

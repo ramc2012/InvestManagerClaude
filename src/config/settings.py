@@ -158,6 +158,11 @@ class Settings(BaseSettings):
     execution_transport: str = "inmemory"
     agent_latency_metrics_enabled: bool = True
     agent_latency_metrics_window: int = Field(default=256, ge=32, le=4096)
+    # Sub-second execution engine (event-driven, bar-close callbacks)
+    execution_engine_enabled: bool = False
+    execution_engine_crypto_only: bool = True   # Phase 1: crypto only
+    execution_engine_bar_resolutions: str = "1,3,5,15"
+    execution_engine_history_bars: int = Field(default=500, ge=50, le=2000)
 
     # --- NATS / JetStream ---
     nats_enabled: bool = False

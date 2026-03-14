@@ -181,11 +181,20 @@ class FyersClient:
 
     @property
     def is_authenticated(self) -> bool:
-        """Check if we have an access token and can reach Fyers."""
+        """Check if we have an access token and Fyers client initialized.
+
+        Token-presence only — no network call. Use probe_auth() for a
+        one-time connectivity check at startup.
+        """
+        return bool(self._access_token and self._fyers)
+
+    async def probe_auth(self) -> bool:
+        """One-time async connectivity probe. Call at startup only, never in hot path."""
         if not self._access_token or not self._fyers:
             return False
         try:
-            resp = self._fyers.get_profile()
+            import asyncio
+            resp = await asyncio.to_thread(self._fyers.get_profile)
             return resp.get("s") == "ok"
         except Exception:
             return False

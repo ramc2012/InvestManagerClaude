@@ -39,6 +39,7 @@ from src.api.routes.history import router as history_router
 from src.api.routes.agent import router as agent_router
 from src.api.routes.fractal_profile import router as fractal_profile_router
 from src.api.routes.scanner import router as scanner_router
+from src.api.routes.telemetry import router as telemetry_router
 from src.config.constants import (
     API_V1_PREFIX,
     ALL_TIMEFRAMES,
@@ -211,7 +212,61 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
 
         asyncio.create_task(_auto_start_agent())
 
+    # Phase 1: sub-second execution engine (event-driven, crypto pilot)
+    if settings.execution_engine_enabled:
+        async def _start_execution_engine() -> None:
+            await asyncio.sleep(3)  # let aggregator settle
+            try:
+                from src.execution.execution_engine import AsyncOrderGateway, ExecutionEngine
+                from src.api.dependencies import get_trading_agent
+
+                agent = get_trading_agent()
+                # Build gateway from agent's order_manager + risk_manager
+                gateway = AsyncOrderGateway(
+                    order_manager=agent.order_manager,
+                    risk_manager=agent.risk_manager,
+                    config=agent.config,
+                )
+                # Collect strategies from agent's executor
+                strategies = list(agent.executor._strategies.values()) if hasattr(agent, "executor") else []
+
+                from src.database.connection import get_session_factory
+                session_factory = get_session_factory()
+
+                exec_engine = ExecutionEngine(
+                    aggregator=aggregator,
+                    order_gateway=gateway,
+                    strategies=strategies,
+                    config=agent.config,
+                    event_bus=agent.event_bus if hasattr(agent, "event_bus") else None,
+                    session_factory=session_factory,
+                )
+
+                # Determine symbols: crypto-only in Phase 1
+                if settings.execution_engine_crypto_only:
+                    symbols = [s for s in agent.config.symbols if "CRYPTO:" in s or "BTC" in s or "ETH" in s or "USDT" in s]
+                else:
+                    symbols = list(agent.config.symbols)
+
+                if symbols:
+                    await exec_engine.start(symbols)
+                    app.state.execution_engine = exec_engine
+                    logger.info("execution_engine_wired", symbols=symbols)
+                else:
+                    logger.info("execution_engine_no_crypto_symbols")
+            except Exception as exc:
+                logger.error("execution_engine_start_failed", error=str(exc))
+
+        asyncio.create_task(_start_execution_engine())
+
     yield
+
+    try:
+        exec_engine = getattr(app.state, "execution_engine", None)
+        if exec_engine is not None:
+            await exec_engine.stop()
+    except Exception:
+        pass
 
     try:
         agent = get_trading_agent()
@@ -279,6 +334,7 @@ def create_app() -> FastAPI:
     app.include_router(scanner_router, prefix=API_V1_PREFIX)
     app.include_router(fractal_profile_router, prefix=API_V1_PREFIX)
     app.include_router(agent_router, prefix=API_V1_PREFIX)
+    app.include_router(telemetry_router, prefix=API_V1_PREFIX)
 
     return app
 

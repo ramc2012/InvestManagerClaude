@@ -57,7 +57,8 @@ class RuntimeManager:
             refreshed = await asyncio.to_thread(self._client.try_auto_refresh_with_saved_pin, False)
             if refreshed:
                 logger.info("runtime_token_auto_refreshed")
-            if not self._client.is_authenticated:
+            # probe_auth() does the one-time network check (not the hot-path property)
+            if not await self._client.probe_auth():
                 logger.warning("runtime_not_started_not_authenticated")
                 return
 
