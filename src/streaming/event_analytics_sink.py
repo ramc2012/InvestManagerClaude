@@ -191,8 +191,8 @@ class EventAnalyticsSink:
 
         if stream == "market_ticks":
             row: Dict[str, Any] = {
-                "event_time":        envelope["event_time"],
-                "event_date":        envelope["event_time"][:10],
+                "event_time":        EventAnalyticsSink._normalize_ts(str(envelope.get("event_time") or "")),
+                "event_date":        str(envelope.get("event_time") or "")[:10],
                 "symbol":            envelope.get("symbol", ""),
                 "market":            envelope.get("market", ""),
                 "ltp":               float(envelope.get("ltp") or 0.0),
@@ -205,8 +205,8 @@ class EventAnalyticsSink:
             table = "market_ticks"
         elif stream == "market_bars":
             row = {
-                "event_time": envelope["event_time"],
-                "event_date": envelope["event_time"][:10],
+                "event_time": EventAnalyticsSink._normalize_ts(str(envelope.get("event_time") or "")),
+                "event_date": str(envelope.get("event_time") or "")[:10],
                 "symbol":     envelope.get("symbol", ""),
                 "market":     envelope.get("market", ""),
                 "timeframe":  envelope.get("timeframe", ""),
@@ -220,8 +220,8 @@ class EventAnalyticsSink:
             table = "market_bars"
         else:
             row = {
-                "event_time": envelope.get("event_time", ""),
-                "event_date": (envelope.get("event_time") or "")[:10],
+                "event_time": EventAnalyticsSink._normalize_ts(str(envelope.get("event_time") or "")),
+                "event_date": str(envelope.get("event_time") or "")[:10],
                 "event_id":   envelope.get("event_id", ""),
                 "source":     envelope.get("source", ""),
                 "event_type": envelope.get("event_type", ""),
@@ -245,6 +245,25 @@ class EventAnalyticsSink:
     # ------------------------------------------------------------------
     # Serialisation helpers
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def _normalize_ts(ts: str) -> str:
+        """Convert ISO 8601 timestamp to ClickHouse-compatible format.
+
+        ClickHouse DateTime64 accepts ``YYYY-MM-DD HH:MM:SS.mmm`` but may
+        reject the ``+00:00`` UTC offset suffix in older builds.
+        """
+        if not ts:
+            return "1970-01-01 00:00:00.000"
+        # Replace T with space, strip timezone offset / Z suffix
+        ts = ts.replace("T", " ")
+        for suffix in ("+00:00", "-00:00", "Z"):
+            ts = ts.replace(suffix, "")
+        # Truncate to millisecond precision (23 chars: YYYY-MM-DD HH:MM:SS.mmm)
+        if "." in ts:
+            date_part, frac = ts.rsplit(".", 1)
+            ts = f"{date_part}.{frac[:3]:0<3}"
+        return ts[:23]
 
     @staticmethod
     def _dumps_bytes(obj: Any) -> bytes:

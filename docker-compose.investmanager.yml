@@ -220,8 +220,7 @@ services:
     image: clickhouse/clickhouse-server:24-alpine
     container_name: InvestManagerClaude-clickhouse
     ports:
-      - "8124:8123"   # HTTP API  (offset +1 from default 8123 to avoid conflicts)
-      - "9001:9000"   # Native TCP (offset +1 from default 9000)
+      - "8124:8123"   # HTTP API  (offset +1 from default 8123 to avoid local conflicts)
     environment:
       CLICKHOUSE_DB: invest_manager
       CLICKHOUSE_USER: default
