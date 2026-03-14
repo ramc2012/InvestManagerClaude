@@ -631,6 +631,78 @@ class PositionManager:
             return (entry - exit_price) * qty
         return 0.0
 
+    # =========================================================================
+    # Socket Read-Model Updates (Phase 2)
+    # =========================================================================
+
+    def apply_trade_update(self, msg: dict) -> None:
+        """Update position from a Fyers trade socket event (fill confirmation).
+
+        Called on the event-loop thread by AsyncOrderGateway._apply_trade_update().
+        Keeps in-memory position state consistent without polling REST.
+
+        Socket message shape (after FyersOrderSocket parsing):
+            { "s": "ok", "trades": { "symbol": "NSE:...", "tradedPrice": 100.0,
+                                      "tradedQty": 50, "side": 1, ... } }
+        """
+        try:
+            trade_data = msg.get("trades", {})
+            symbol = str(trade_data.get("symbol", ""))
+            traded_price = float(trade_data.get("tradedPrice", 0) or 0)
+            traded_qty = int(trade_data.get("tradedQty", 0) or 0)
+            # Fyers side: 1=Buy, -1=Sell
+            side_val = int(trade_data.get("side", 0) or 0)
+
+            if not symbol or traded_price <= 0 or traded_qty <= 0:
+                return
+
+            strategy_tag = str(trade_data.get("orderTag", "socket"))
+
+            if side_val == 1:
+                self.open_position(symbol, traded_qty, traded_price, PositionSide.LONG, strategy_tag)
+            elif side_val == -1:
+                pos = self.get_position(symbol)
+                if pos and pos.side == PositionSide.LONG:
+                    self.close_position(symbol, traded_qty, traded_price, strategy_tag)
+                else:
+                    self.open_position(symbol, traded_qty, traded_price, PositionSide.SHORT, strategy_tag)
+
+            logger.info(
+                "position_trade_update_applied",
+                symbol=symbol,
+                side=side_val,
+                qty=traded_qty,
+                price=traded_price,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("apply_trade_update_error", error=str(exc))
+
+    def apply_position_update(self, msg: dict) -> None:
+        """Reconcile position from a Fyers position socket event.
+
+        Used for realtime P&L and net quantity correction.
+        Does NOT open/close — that's done by apply_trade_update().
+        Just updates current_price for live P&L tracking.
+
+        Socket message shape:
+            { "s": "ok", "positions": { "symbol": "NSE:...", "ltp": 101.5,
+                                         "netQty": 50, "side": 1 } }
+        """
+        try:
+            pos_data = msg.get("positions", {})
+            symbol = str(pos_data.get("symbol", ""))
+            ltp = float(pos_data.get("ltp", 0) or 0)
+
+            if not symbol or ltp <= 0:
+                return
+
+            pos = self.get_position(symbol)
+            if pos is not None:
+                pos.current_price = ltp
+                logger.debug("position_ltp_updated", symbol=symbol, ltp=ltp)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("apply_position_update_error", error=str(exc))
+
     def _persist_state(self) -> None:
         if self._state_path is None:
             return

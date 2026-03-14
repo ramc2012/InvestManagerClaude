@@ -212,22 +212,26 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
 
         asyncio.create_task(_auto_start_agent())
 
-    # Phase 1: sub-second execution engine (event-driven, crypto pilot)
+    # Phase 2: sub-second execution engine with Fyers order socket
     if settings.execution_engine_enabled:
         async def _start_execution_engine() -> None:
-            await asyncio.sleep(3)  # let aggregator settle
+            await asyncio.sleep(3)  # let aggregator + agent settle
             try:
-                from src.execution.execution_engine import AsyncOrderGateway, ExecutionEngine
-                from src.api.dependencies import get_trading_agent
+                from src.execution.async_order_gateway import AsyncOrderGateway
+                from src.execution.execution_engine import ExecutionEngine
 
                 agent = get_trading_agent()
-                # Build gateway from agent's order_manager + risk_manager
+
+                # Phase 2: proper AsyncOrderGateway with Fyers order socket
                 gateway = AsyncOrderGateway(
+                    fyers_client=agent.fyers_client if hasattr(agent, "fyers_client") else None,
                     order_manager=agent.order_manager,
+                    position_manager=agent.position_manager if hasattr(agent, "position_manager") else None,
                     risk_manager=agent.risk_manager,
                     config=agent.config,
+                    paper_mode=agent.order_manager.paper_mode,
                 )
-                # Collect strategies from agent's executor
+
                 strategies = list(agent.executor._strategies.values()) if hasattr(agent, "executor") else []
 
                 from src.database.connection import get_session_factory
@@ -242,18 +246,25 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
                     session_factory=session_factory,
                 )
 
-                # Determine symbols: crypto-only in Phase 1
+                # Phase 2: extend to NSE + crypto when crypto_only=false
                 if settings.execution_engine_crypto_only:
-                    symbols = [s for s in agent.config.symbols if "CRYPTO:" in s or "BTC" in s or "ETH" in s or "USDT" in s]
+                    symbols = [
+                        s for s in agent.config.symbols
+                        if "CRYPTO:" in s or "BTC" in s or "ETH" in s or "USDT" in s
+                    ]
                 else:
-                    symbols = list(agent.config.symbols)
+                    # Include NSE + crypto; exclude US equities (no Fyers tick feed for US)
+                    symbols = [
+                        s for s in agent.config.symbols
+                        if not s.startswith("US:")
+                    ]
 
                 if symbols:
                     await exec_engine.start(symbols)
                     app.state.execution_engine = exec_engine
-                    logger.info("execution_engine_wired", symbols=symbols)
+                    logger.info("execution_engine_wired", symbols=symbols, phase=2)
                 else:
-                    logger.info("execution_engine_no_crypto_symbols")
+                    logger.info("execution_engine_no_eligible_symbols")
             except Exception as exc:
                 logger.error("execution_engine_start_failed", error=str(exc))
 

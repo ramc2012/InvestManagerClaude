@@ -1195,26 +1195,27 @@ class TradingAgent:
                     continue
                 self._circuit_breaker_notified = False
 
-                # Emit thinking summary
-                short_name = lambda s: s.split(":")[-1].split("-")[0]
-                await self.event_bus.emit(AgentEvent(
-                    event_type=AgentEventType.THINKING,
-                    title=f"Cycle {self._cycle_count} Complete",
-                    message=(
-                        f"Scanned {len(active_symbols)} symbols "
-                        f"({', '.join(short_name(s) for s in active_symbols)}). "
-                        f"Open positions: {portfolio.get('position_count', 0)}. "
-                        f"Daily P&L: {self._daily_pnl:+,.0f}. "
-                        f"Next scan in {self.config.scan_interval_seconds}s."
-                    ),
-                    severity="info",
-                    metadata={
-                        "cycle": self._cycle_count,
-                        "pnl": self._daily_pnl,
-                        "active_symbols": active_symbols,
-                        "sessions": sessions,
-                    },
-                ))
+                # Emit thinking summary — sampled every 10 cycles to avoid flooding the bus
+                if self._cycle_count % 10 == 0:
+                    short_name = lambda s: s.split(":")[-1].split("-")[0]
+                    await self.event_bus.emit(AgentEvent(
+                        event_type=AgentEventType.THINKING,
+                        title=f"Cycle {self._cycle_count} Complete",
+                        message=(
+                            f"Scanned {len(active_symbols)} symbols "
+                            f"({', '.join(short_name(s) for s in active_symbols)}). "
+                            f"Open positions: {portfolio.get('position_count', 0)}. "
+                            f"Daily P&L: {self._daily_pnl:+,.0f}. "
+                            f"Next scan in {self.config.scan_interval_seconds}s."
+                        ),
+                        severity="info",
+                        metadata={
+                            "cycle": self._cycle_count,
+                            "pnl": self._daily_pnl,
+                            "active_symbols": active_symbols,
+                            "sessions": sessions,
+                        },
+                    ))
 
                 await self._maybe_emit_periodic_summary()
                 self._latency_tracker.record(
@@ -1255,16 +1256,8 @@ class TradingAgent:
         timeframe_frames: Dict[str, pd.DataFrame] = {}
         candidate_signals: List[Dict[str, Any]] = []
 
-        await self.event_bus.emit(AgentEvent(
-            event_type=AgentEventType.MARKET_SCAN,
-            title=f"Scanning {short_name}",
-            message=(
-                f"Fetching candles for {symbol} across "
-                f"{', '.join(execution_timeframes)}..."
-            ),
-            severity="info",
-            metadata={"symbol": symbol, "timeframes": execution_timeframes},
-        ))
+        # MARKET_SCAN emit removed from hot path — reduces event bus pressure.
+        # Signals, trades, and errors are still always emitted below.
 
         had_data = False
         for timeframe in execution_timeframes:
@@ -1296,13 +1289,7 @@ class TradingAgent:
             regime_meta = self._market_regime_profile(df, symbol_market)
             ltp = float(df["close"].iloc[-1])
             tf_label = f"{timeframe}m" if timeframe.isdigit() else timeframe
-            await self.event_bus.emit(AgentEvent(
-                event_type=AgentEventType.MARKET_DATA_RECEIVED,
-                title=f"{short_name} LTP ({tf_label}): {ltp:,.2f}",
-                message=f"Loaded {len(df)} candles ({tf_label}). Last close: {ltp:,.2f}.",
-                severity="info",
-                metadata={"symbol": symbol, "ltp": ltp, "candles": len(df), "timeframe": timeframe},
-            ))
+            # MARKET_DATA_RECEIVED removed from hot path — LTP visible via /api/v1/telemetry
 
             # Run strategies and namespace the symbol key with timeframe so
             # dedupe state doesn't suppress valid signals across resolutions.
@@ -1315,13 +1302,7 @@ class TradingAgent:
                     logger.debug("strategy_skipped_auto_disabled", strategy=strat_name, symbol=symbol)
                     continue
 
-                await self.event_bus.emit(AgentEvent(
-                    event_type=AgentEventType.STRATEGY_ANALYZING,
-                    title=f"Running {strat_name} ({tf_label})",
-                    message=f"Analyzing {short_name} on {tf_label} with {strat_name}...",
-                    severity="info",
-                    metadata={"symbol": symbol, "strategy": strat_name, "timeframe": timeframe},
-                ))
+                # STRATEGY_ANALYZING removed from hot path — fires every symbol×strategy×timeframe
 
                 strategy_signals = [r for r in results if r.get("strategy") == strat_name]
                 actionable = [

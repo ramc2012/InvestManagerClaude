@@ -7,6 +7,7 @@ trading through the Fyers API.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 from dataclasses import dataclass, field
@@ -199,22 +200,10 @@ class OrderManager:
     # =========================================================================
 
     def place_order(self, order: Order) -> OrderResult:
-        """Place an order (paper or live).
+        """Place an order synchronously (paper or live).
 
-        In paper mode, market orders are immediately filled at a simulated
-        price. Limit and stop orders are set to 'placed' status and can be
-        filled later via simulate_fill().
-
-        In live mode, the order is sent to the Fyers API.
-
-        Args:
-            order: The Order to place.
-
-        Returns:
-            OrderResult indicating success or failure.
-
-        Raises:
-            OrderError: If live mode is used without a Fyers client set.
+        Kept for backward-compatibility with non-async callers.
+        Prefer place_order_async() in the execution lane hot path.
         """
         if order.quantity <= 0:
             return OrderResult(
@@ -226,6 +215,27 @@ class OrderManager:
             return self._paper_place(order)
 
         return self._live_place(order)
+
+    async def place_order_async(self, order: Order) -> OrderResult:
+        """Place an order asynchronously — non-blocking for the event loop.
+
+        Paper mode executes synchronously (already in-memory, no I/O).
+        Live mode wraps the Fyers REST call in asyncio.to_thread() so the
+        event loop is free while waiting for the broker HTTP response.
+
+        Phase 2 upgrade: replace asyncio.to_thread() with Fyers order socket
+        in AsyncOrderGateway once the socket integration is complete.
+        """
+        if order.quantity <= 0:
+            return OrderResult(
+                success=False,
+                message="Order quantity must be positive.",
+            )
+
+        if self.paper_mode:
+            return self._paper_place(order)
+
+        return await asyncio.to_thread(self._live_place, order)
 
     # =========================================================================
     # Order Cancellation
@@ -704,6 +714,65 @@ class OrderManager:
                 message=f"Cancel error: {exc}",
                 order=order,
             )
+
+    # =========================================================================
+    # Socket Read-Model Updates (Phase 2)
+    # =========================================================================
+
+    def apply_socket_update(self, msg: dict) -> None:
+        """Update order state from a Fyers order socket message.
+
+        Called on the event-loop thread by AsyncOrderGateway._apply_order_update().
+        Keeps in-memory order state consistent without polling REST.
+
+        Socket message shape (after FyersOrderSocket parsing):
+            { "s": "ok", "orders": { "id": "...", "status": 2, "tradedPrice": 100.0, ... } }
+        """
+        try:
+            order_data = msg.get("orders", {})
+            broker_id = str(order_data.get("id", ""))
+            if not broker_id:
+                return
+
+            # Map Fyers order status codes → our OrderStatus
+            # Fyers: 1=Cancelled, 2=Traded/Filled, 3=For Future Use, 4=Transit,
+            #        5=Rejected, 6=Pending
+            fyers_status = int(order_data.get("status", 0))
+            _status_map = {
+                1: OrderStatus.CANCELLED,
+                2: OrderStatus.FILLED,
+                4: OrderStatus.PLACED,
+                5: OrderStatus.REJECTED,
+                6: OrderStatus.PLACED,
+            }
+            new_status = _status_map.get(fyers_status)
+            if new_status is None:
+                return
+
+            order = self._orders.get(broker_id)
+            if order is None:
+                return
+
+            order.status = new_status
+            if new_status == OrderStatus.FILLED:
+                traded_price = float(order_data.get("tradedPrice", 0) or 0)
+                traded_qty = int(order_data.get("tradedQty", order.quantity) or order.quantity)
+                if traded_price > 0:
+                    order.fill_price = traded_price
+                    order.fill_quantity = traded_qty
+                    from datetime import datetime
+                    order.filled_at = datetime.now(tz=__import__("src.config.market_hours", fromlist=["IST"]).IST)
+            elif new_status == OrderStatus.REJECTED:
+                order.rejection_reason = str(order_data.get("message", "Rejected by broker"))
+
+            self._persist_state()
+            logger.info(
+                "order_socket_update_applied",
+                order_id=broker_id,
+                status=new_status.value,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("apply_socket_update_error", error=str(exc))
 
     # =========================================================================
     # Internal Helpers

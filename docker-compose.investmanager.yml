@@ -11,7 +11,7 @@ services:
     container_name: InvestManagerClaude-db
     restart: unless-stopped
     ports:
-      - "5433:5432"
+      - "5435:5432"
     environment:
       POSTGRES_DB: ${DB_NAME:-investmanager}
       POSTGRES_USER: ${DB_USER:-trader}
@@ -66,11 +66,7 @@ services:
     ports:
       - "4222:4222"    # client connections
       - "8222:8222"    # HTTP monitoring
-    command: >
-      -js
-      -m 8222
-      --store_dir /data
-      --max_payload 8MB
+    command: ["-js", "-m", "8222", "--store_dir", "/data"]
     volumes:
       - investmanager_nats_data:/data
     healthcheck:
@@ -92,7 +88,7 @@ services:
     container_name: InvestManagerClaude-backend
     restart: unless-stopped
     ports:
-      - "8001:8000"
+      - "8002:8000"
     environment:
       # --- Database ---
       DB_HOST: timescaledb
@@ -145,9 +141,9 @@ services:
       TELEGRAM_STATUS_INTERVAL_MINUTES: ${TELEGRAM_STATUS_INTERVAL_MINUTES:-30}
       USD_INR_REFERENCE_RATE: ${USD_INR_REFERENCE_RATE:-83.0}
       DATA_DIR: /app/data
-      # --- Execution engine (Phase 1 — crypto pilot) ---
+      # --- Execution engine (Phase 2 — NSE + crypto, no US equities) ---
       EXECUTION_ENGINE_ENABLED: "true"
-      EXECUTION_ENGINE_CRYPTO_ONLY: "true"
+      EXECUTION_ENGINE_CRYPTO_ONLY: "false"
       EXECUTION_ENGINE_BAR_RESOLUTIONS: "1,3,5,15"
       EXECUTION_ENGINE_HISTORY_BARS: "500"
     volumes:
@@ -180,13 +176,13 @@ services:
       args:
         API_HOST: backend
         NEXT_PUBLIC_API_URL: /api/v1
-        NEXT_PUBLIC_WS_URL: ws://localhost:8001/api/v1
+        NEXT_PUBLIC_WS_URL: ws://localhost:8002/api/v1
         NEXT_PUBLIC_APP_NAME_BASE: "INVEST MANAGER"
         NEXT_PUBLIC_APP_INSTANCE_LABEL: "CLAUDE"
     container_name: InvestManagerClaude-frontend
     restart: unless-stopped
     ports:
-      - "3001:3000"
+      - "3002:3000"
     environment:
       API_HOST: backend
       NEXT_PUBLIC_API_URL: /api/v1

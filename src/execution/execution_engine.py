@@ -1,15 +1,13 @@
 """ExecutionEngine — supervisor for per-symbol SymbolActors.
 
-Replaces the TradingAgent scan loop for symbols that have live tick coverage.
-Phase 1: crypto symbols only (no Fyers tick feed for US equities).
+Phase 1: crypto symbols only (event-driven bar-close, no DB in hot path).
+Phase 2: NSE symbols added; AsyncOrderGateway uses Fyers order socket for ACKs.
 
 Lifecycle:
     engine = ExecutionEngine(aggregator, order_gateway, config, event_bus)
-    await engine.start(crypto_symbols)      # warms actors from DB, registers callbacks
+    await engine.start(symbols)   # warms actors from DB, connects socket, registers callbacks
     ...
-    await engine.stop()                     # unregisters callbacks, cleans up
-
-The existing TradingAgent continues to handle NSE and US symbols during Phase 1.
+    await engine.stop()           # disconnects socket, unregisters callbacks
 """
 
 from __future__ import annotations
@@ -19,8 +17,9 @@ import time
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any
 
+from src.execution.async_order_gateway import AsyncOrderGateway  # Phase 2 gateway
 from src.execution.symbol_actor import SymbolActor, _BAR_RESOLUTIONS
-from src.telemetry.latency_tracker import SCAN_CYCLE, all_snapshots
+from src.telemetry.latency_tracker import all_snapshots
 from src.utils.logger import get_logger
 
 if TYPE_CHECKING:
@@ -38,67 +37,6 @@ def _bar_minutes_to_timeframe(bm: int) -> str:
     if bm >= 1440:
         return "D"
     return str(bm)
-
-
-class AsyncOrderGateway:
-    """Thin async wrapper around OrderManager for the execution lane.
-
-    Phase 1: wraps synchronous place_order with asyncio.to_thread.
-    Phase 2: replace with Fyers order socket.
-    """
-
-    def __init__(self, order_manager: Any, risk_manager: Any, config: Any) -> None:
-        self._order_manager = order_manager
-        self._risk = risk_manager
-        self._config = config
-
-    async def submit_signal(self, signal: Any) -> None:
-        """Risk-check a signal and submit an order. Fire-and-forget safe."""
-        from src.execution.order_manager import Order, OrderSide, OrderType, ProductType
-
-        t0 = time.monotonic_ns()
-
-        # In-memory risk check (no I/O)
-        try:
-            ok, reason = self._risk.validate_trade(
-                symbol=signal.symbol,
-                side=signal.signal_type.value,
-                price=signal.price or 0.0,
-                quantity=1,
-                stop_loss=signal.stop_loss,
-            )
-        except Exception as exc:  # noqa: BLE001
-            logger.debug("risk_validate_error", error=str(exc))
-            ok = True  # allow through if risk manager signature differs; gateway will re-check
-
-        if not ok:
-            logger.info("signal_rejected_by_risk", symbol=signal.symbol, reason=reason)
-            return
-
-        side = OrderSide.BUY if signal.signal_type.value == "BUY" else OrderSide.SELL
-        order = Order(
-            symbol=signal.symbol,
-            side=side,
-            quantity=1,
-            order_type=OrderType.MARKET,
-            product_type=ProductType.INTRADAY,
-            stop_loss=signal.stop_loss,
-            target=signal.target,
-            metadata={"strategy": signal.strategy_name, "signal_strength": signal.strength.value},
-        )
-
-        try:
-            result = await asyncio.to_thread(self._order_manager.place_order, order)
-            elapsed_ms = (time.monotonic_ns() - t0) / 1_000_000
-            logger.info(
-                "order_submitted",
-                symbol=signal.symbol,
-                side=side.value,
-                elapsed_ms=round(elapsed_ms, 1),
-                result=str(result),
-            )
-        except Exception as exc:  # noqa: BLE001
-            logger.error("order_submit_failed", symbol=signal.symbol, error=str(exc))
 
 
 class ExecutionEngine:
@@ -139,11 +77,14 @@ class ExecutionEngine:
     # ------------------------------------------------------------------
 
     async def start(self, symbols: list[str]) -> None:
-        """Create SymbolActors for *symbols*, warm from DB, register bar-close callbacks."""
+        """Create SymbolActors for *symbols*, warm from DB, connect order socket, register bar-close callbacks."""
         if self._running:
             return
         self._running = True
         logger.info("execution_engine_starting", symbols=symbols)
+
+        # Phase 2: connect Fyers order socket for ACK/fill events
+        await self._gateway.connect()
 
         for symbol in symbols:
             try:
@@ -165,7 +106,7 @@ class ExecutionEngine:
         logger.info("execution_engine_started", actor_count=len(self._actors))
 
     async def stop(self) -> None:
-        """Unregister all callbacks and clean up."""
+        """Unregister all callbacks, disconnect order socket, clean up."""
         self._running = False
         for actor in self._actors.values():
             self._aggregator.remove_bar_close_callback(actor.on_bar_close)
@@ -176,6 +117,7 @@ class ExecutionEngine:
                 await self._monitor_task
             except asyncio.CancelledError:
                 pass
+        await self._gateway.disconnect()
         logger.info("execution_engine_stopped")
 
     def reset_session(self) -> None:
