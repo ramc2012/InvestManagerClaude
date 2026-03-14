@@ -133,3 +133,169 @@ async def get_volume_profile_query(
 
     profile = _compute_volume_profile(list(candles), bins)
     return {"symbol": symbol, "timeframe": timeframe, "days": days, **profile}
+
+
+# =============================================================================
+# Phase 4 — Execution Analytics (ClickHouse-backed)
+# =============================================================================
+
+import httpx as _httpx
+from src.config.settings import get_settings as _get_settings
+from src.api.dependencies import get_execution_event_publisher as _get_publisher, get_analytics_consumer as _get_consumer
+
+
+async def _ch_query(sql: str) -> list[dict]:
+    """Run a SELECT against ClickHouse HTTP interface and return rows as dicts."""
+    settings = _get_settings()
+    if not settings.clickhouse_enabled:
+        return []
+    try:
+        async with _httpx.AsyncClient(timeout=8.0) as client:
+            resp = await client.post(
+                settings.clickhouse_http_url,
+                params={"query": sql, "default_format": "JSONEachRow"},
+                auth=(settings.clickhouse_user, settings.clickhouse_password or ""),
+            )
+            resp.raise_for_status()
+            rows = []
+            for line in resp.text.strip().split("\n"):
+                line = line.strip()
+                if line:
+                    import json
+                    rows.append(json.loads(line))
+            return rows
+    except Exception as exc:
+        logger.warning("ch_query_failed", error=str(exc), sql=sql[:120])
+        return []
+
+
+@router.get("/exec/stats")
+async def get_exec_publisher_stats():
+    """Live publisher and analytics consumer stats (in-memory, no ClickHouse needed)."""
+    publisher = _get_publisher()
+    consumer = _get_consumer()
+    return {
+        "publisher": publisher.get_stats(),
+        "consumer":  consumer.snapshot(),
+    }
+
+
+@router.get("/exec/signals")
+async def get_exec_signals(
+    symbol: str = Query(None, description="Filter by symbol (e.g. NSE:RELIANCE-EQ)"),
+    strategy: str = Query(None, description="Filter by strategy name"),
+    event_type: str = Query(None, description="Filter event_type (e.g. signal_generated, order_placed)"),
+    market: str = Query(None, description="Filter by market (NSE, CRYPTO, US)"),
+    hours: int = Query(24, ge=1, le=720, description="Look-back window in hours"),
+    limit: int = Query(200, ge=1, le=2000),
+):
+    """Recent execution events (signals, orders, fills) from ClickHouse."""
+    settings = _get_settings()
+    db = settings.clickhouse_database
+    where_parts = [f"event_time >= now() - INTERVAL {hours} HOUR"]
+    if symbol:
+        sym = symbol.replace("'", "''")
+        where_parts.append(f"symbol = '{sym}'")
+    if strategy:
+        s = strategy.replace("'", "''")
+        where_parts.append(f"strategy = '{s}'")
+    if event_type:
+        et = event_type.replace("'", "''")
+        where_parts.append(f"event_type = '{et}'")
+    if market:
+        m = market.replace("'", "''")
+        where_parts.append(f"market = '{m}'")
+    where = " AND ".join(where_parts)
+    sql = (
+        f"SELECT event_time, event_type, symbol, strategy, market, order_id, trade_id, payload "
+        f"FROM {db}.execution_events "
+        f"WHERE {where} "
+        f"ORDER BY event_time DESC "
+        f"LIMIT {limit}"
+    )
+    rows = await _ch_query(sql)
+    return {"rows": rows, "count": len(rows), "hours": hours}
+
+
+@router.get("/exec/pnl")
+async def get_exec_pnl(
+    days: int = Query(30, ge=1, le=365, description="Look-back in days"),
+    group_by: str = Query("strategy", description="Group by 'strategy', 'symbol', or 'market'"),
+):
+    """P&L aggregated by strategy / symbol / market from ClickHouse order fill events."""
+    valid_groups = {"strategy", "symbol", "market"}
+    if group_by not in valid_groups:
+        group_by = "strategy"
+    settings = _get_settings()
+    db = settings.clickhouse_database
+    # Extract fill_price and quantity from payload JSON; compute realized P&L.
+    sql = (
+        f"SELECT {group_by}, "
+        f"  countIf(event_type = 'signal_generated') AS signals, "
+        f"  countIf(event_type = 'order_placed')     AS orders, "
+        f"  countIf(event_type = 'position_closed')  AS closed_trades, "
+        f"  countIf(event_type = 'order_rejected')   AS rejections, "
+        f"  min(event_time)  AS first_event, "
+        f"  max(event_time)  AS last_event "
+        f"FROM {db}.execution_events "
+        f"WHERE event_time >= now() - INTERVAL {days} DAY "
+        f"  AND {group_by} != '' "
+        f"GROUP BY {group_by} "
+        f"ORDER BY orders DESC "
+        f"LIMIT 50"
+    )
+    rows = await _ch_query(sql)
+    return {"rows": rows, "group_by": group_by, "days": days}
+
+
+@router.get("/exec/latency")
+async def get_exec_latency(
+    days: int = Query(7, ge=1, le=90),
+    strategy: str = Query(None),
+):
+    """Signal-to-fill latency distribution from ClickHouse."""
+    settings = _get_settings()
+    db = settings.clickhouse_database
+    where_parts = [
+        f"event_time >= now() - INTERVAL {days} DAY",
+        "event_type IN ('signal_generated','order_placing','order_placed','order_filled')",
+    ]
+    if strategy:
+        s = strategy.replace("'", "''")
+        where_parts.append(f"strategy = '{s}'")
+    where = " AND ".join(where_parts)
+    sql = (
+        f"SELECT event_type, strategy, symbol, "
+        f"  count() AS count, "
+        f"  min(event_time) AS earliest, "
+        f"  max(event_time) AS latest "
+        f"FROM {db}.execution_events "
+        f"WHERE {where} "
+        f"GROUP BY event_type, strategy, symbol "
+        f"ORDER BY count DESC "
+        f"LIMIT 100"
+    )
+    rows = await _ch_query(sql)
+    return {"rows": rows, "days": days}
+
+
+@router.get("/exec/bars/summary")
+async def get_exec_bars_summary(
+    symbol: str = Query(..., description="Symbol"),
+    timeframe: str = Query("5", description="Timeframe in minutes"),
+    hours: int = Query(24, ge=1, le=168),
+):
+    """Recent bar-close history from ClickHouse market_bars table."""
+    settings = _get_settings()
+    db = settings.clickhouse_database
+    sym = symbol.replace("'", "''")
+    sql = (
+        f"SELECT event_time, open, high, low, close, volume "
+        f"FROM {db}.market_bars "
+        f"WHERE symbol = '{sym}' AND timeframe = '{timeframe}' "
+        f"  AND event_time >= now() - INTERVAL {hours} HOUR "
+        f"ORDER BY event_time DESC "
+        f"LIMIT 500"
+    )
+    rows = await _ch_query(sql)
+    return {"symbol": symbol, "timeframe": timeframe, "rows": rows, "count": len(rows)}

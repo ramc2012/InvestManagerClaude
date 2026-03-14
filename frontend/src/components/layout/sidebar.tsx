@@ -16,6 +16,7 @@ import {
   BarChart3,
   Brain,
   CandlestickChart,
+  Zap,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { APP_INSTANCE_LABEL, APP_NAME_BASE } from '@/lib/app-brand';
@@ -34,6 +35,7 @@ const navItems = [
   { href: '/backtest',      label: 'Backtest',    icon: FlaskConical },
   { href: '/monitoring',    label: 'Monitoring',  icon: Activity },
   { href: '/ai-agent',      label: 'AI Agent',    icon: Brain },
+  { href: '/analytics/execution', label: 'Exec Analytics', icon: Zap, matchPrefix: '/analytics/execution' },
 ];
 
 const bottomNavItems = [

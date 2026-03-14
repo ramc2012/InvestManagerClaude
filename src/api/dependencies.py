@@ -16,6 +16,7 @@ from src.data.ohlc_cache import OHLCCache, get_ohlc_cache as _get_cache
 from src.data.live.tick_stream import TickStreamBroker
 from src.data.runtime_manager import RuntimeManager
 from src.streaming.execution_event_publisher import ExecutionEventPublisher
+from src.streaming.transport_analytics_consumer import TransportAnalyticsConsumer
 from src.execution.order_manager import OrderManager
 from src.execution.position_manager import PositionManager
 from src.execution.strategy_executor import StrategyExecutor
@@ -33,6 +34,7 @@ from src.watchlist.instrument_registry_service import InstrumentRegistryService
 # =========================================================================
 _candle_broker: Optional[TickStreamBroker] = None
 _execution_event_publisher: Optional[ExecutionEventPublisher] = None
+_analytics_consumer: Optional[TransportAnalyticsConsumer] = None
 
 # =========================================================================
 # Database Dependency
@@ -413,6 +415,20 @@ def get_execution_event_publisher() -> ExecutionEventPublisher:
     return _execution_event_publisher
 
 
+def get_analytics_consumer() -> TransportAnalyticsConsumer:
+    """Return the singleton TransportAnalyticsConsumer (Phase 4)."""
+    global _analytics_consumer
+    if _analytics_consumer is None:
+        _analytics_consumer = TransportAnalyticsConsumer(settings=get_settings())
+    return _analytics_consumer
+
+
+def reset_analytics_consumer() -> None:
+    """Reset analytics consumer singleton on lifespan shutdown."""
+    global _analytics_consumer
+    _analytics_consumer = None
+
+
 def reset_execution_event_publisher() -> None:
     """Reset the publisher singleton (called on lifespan shutdown)."""
     global _execution_event_publisher, _candle_broker
@@ -442,3 +458,4 @@ def reset_managers() -> None:
     _fractal_scan_notifier = None
     _candle_broker = None
     _execution_event_publisher = None
+    _analytics_consumer = None

@@ -32,6 +32,7 @@ from typing import Any, Dict, Optional
 
 from src.agent.events import AgentEvent, AgentEventBus, AgentEventType
 from src.config.settings import Settings, get_settings
+from src.streaming.event_analytics_sink import EventAnalyticsSink
 from src.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -113,6 +114,7 @@ class ExecutionEventPublisher:
         self._nats_client: Any = None
         self._nats_js: Any = None        # JetStream context
         self._kafka_producer: Any = None
+        self._analytics_sink: EventAnalyticsSink = EventAnalyticsSink(self._settings)
 
         self.stats = PublisherStats()
 
@@ -308,6 +310,13 @@ class ExecutionEventPublisher:
                 if isinstance(r, Exception):
                     raise r
 
+        # Phase 4: direct-write to ClickHouse (non-blocking, best-effort)
+        if self._settings.event_direct_analytics_write_enabled and self._analytics_sink.enabled:
+            try:
+                await self._analytics_sink.write_envelope(envelope)
+            except Exception as exc:
+                logger.debug("exec_event_analytics_write_failed", error=str(exc))
+
         envelope["_subject_used"] = nats_subject  # for stats tracking
 
     # ------------------------------------------------------------------
@@ -325,6 +334,13 @@ class ExecutionEventPublisher:
                 await self._connect_kafka()
             except Exception as exc:
                 logger.warning("exec_event_kafka_connect_failed", error=str(exc))
+        # Phase 4: direct-write analytics sink (ClickHouse)
+        if self._settings.event_direct_analytics_write_enabled and self._analytics_sink.enabled:
+            try:
+                await self._analytics_sink.start()
+                logger.info("exec_event_analytics_sink_started")
+            except Exception as exc:
+                logger.warning("exec_event_analytics_sink_start_failed", error=str(exc))
 
     async def _close_backends(self) -> None:
         if self._nats_client is not None:
@@ -346,6 +362,11 @@ class ExecutionEventPublisher:
                 pass
             self._kafka_producer = None
             self.stats.kafka_connected = False
+        # Phase 4: stop analytics sink
+        try:
+            await self._analytics_sink.stop()
+        except Exception:
+            pass
 
     async def _connect_nats(self) -> None:
         try:
@@ -510,13 +531,14 @@ class ExecutionEventPublisher:
 
     def get_stats(self) -> dict[str, Any]:
         return {
-            "running":       self._running,
+            "running":        self._running,
             "nats_connected": self.stats.nats_connected,
             "kafka_connected": self.stats.kafka_connected,
-            "published":     self.stats.published_events,
-            "dropped":       self.stats.dropped_events,
-            "errors":        self.stats.errors,
-            "queue_depth":   self._queue.qsize(),
-            "subjects":      dict(self.stats.subjects_published),
-            "started_at":    self.stats.started_at.isoformat() if self.stats.started_at else None,
+            "published":      self.stats.published_events,
+            "dropped":        self.stats.dropped_events,
+            "errors":         self.stats.errors,
+            "queue_depth":    self._queue.qsize(),
+            "subjects":       dict(self.stats.subjects_published),
+            "started_at":     self.stats.started_at.isoformat() if self.stats.started_at else None,
+            "analytics_sink": self._analytics_sink.get_stats(),
         }

@@ -180,9 +180,17 @@ class Settings(BaseSettings):
     clickhouse_host: str = "localhost"
     clickhouse_http_port: int = 8123
     clickhouse_native_port: int = 9000
-    clickhouse_database: str = "ai_trader"
+    clickhouse_database: str = "invest_manager"
     clickhouse_user: str = "default"
     clickhouse_password: str = ""
+
+    # --- Analytics event pipeline ---
+    # Direct-write: publisher writes envelopes straight to ClickHouse (no NATS round-trip).
+    event_direct_analytics_write_enabled: bool = False
+    # Separate NATS-subscriber consumer that drains exec.* subjects into ClickHouse.
+    analytics_consumer_enabled: bool = False
+    analytics_consumer_source: str = "nats"   # "nats" | "kafka"
+    analytics_consumer_group_id: str = "investmanager_analytics"
 
     # --- QuestDB ---
     questdb_enabled: bool = False

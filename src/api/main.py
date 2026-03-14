@@ -10,6 +10,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from datetime import datetime, timedelta, timezone
 
 from src.api.dependencies import (
+    get_analytics_consumer,
     get_execution_event_publisher,
     get_fractal_scan_notifier,
     get_fyers_client,
@@ -17,6 +18,7 @@ from src.api.dependencies import (
     get_telegram_notifier,
     get_tick_aggregator,
     get_trading_agent,
+    reset_analytics_consumer,
     reset_execution_event_publisher,
 )
 from src.api.routes.backtest import router as backtest_router
@@ -202,6 +204,18 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             logger.error("execution_event_publisher_start_failed", error=str(exc))
 
     asyncio.create_task(_start_event_publisher())
+
+    # Phase 4: Start NATS→ClickHouse analytics consumer (if enabled).
+    async def _start_analytics_consumer() -> None:
+        await asyncio.sleep(2)
+        try:
+            consumer = get_analytics_consumer()
+            await consumer.start()
+            app.state.analytics_consumer = consumer
+        except Exception as exc:
+            logger.error("analytics_consumer_start_failed", error=str(exc))
+
+    asyncio.create_task(_start_analytics_consumer())
     notifier = get_telegram_notifier()
     if notifier.is_configured:
         asyncio.create_task(notifier.start())
@@ -310,6 +324,14 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
 
     try:
         await fractal_scan_notifier.stop()
+    except Exception:
+        pass
+
+    try:
+        consumer = getattr(app.state, "analytics_consumer", None)
+        if consumer is not None:
+            await consumer.stop()
+        reset_analytics_consumer()
     except Exception:
         pass
 
