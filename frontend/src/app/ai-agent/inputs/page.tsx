@@ -205,36 +205,90 @@ function StrategyCard({ strategy }: { strategy: AgentInspectorStrategy }) {
   );
 }
 
+// ─── Market-aware timeframe presets ────────────────────────────────────────────
+
+const MARKET_TIMEFRAMES: Record<string, string[]> = {
+  NSE:    ['3', '5', '15', '30', '60', 'D'],
+  BSE:    ['3', '5', '15', '30', '60', 'D'],
+  US:     ['5', '15', '30', '60', 'D', 'W'],
+  CRYPTO: ['1', '3', '5', '15', '60', 'D'],
+  ALL:    ['1', '3', '5', '15', '30', '60', 'D'],
+};
+
+function marketBadgeClass(market: string) {
+  switch (market.toUpperCase()) {
+    case 'NSE': case 'BSE': return 'bg-blue-500/15 text-blue-300 border-blue-500/30';
+    case 'US':              return 'bg-violet-500/15 text-violet-300 border-violet-500/30';
+    case 'CRYPTO':          return 'bg-amber-500/15 text-amber-300 border-amber-500/30';
+    default:                return 'bg-slate-700 text-slate-300 border-slate-600';
+  }
+}
+
 export default function AgentInputsPage() {
   const { data: status } = useAgentStatus();
   const { data: strategiesData } = useAvailableStrategies();
   const { data: universe } = useWatchlistUniverse();
 
+  const [marketFilter, setMarketFilter] = useState<'ALL' | 'NSE' | 'US' | 'CRYPTO'>('ALL');
   const [symbolOverride, setSymbolOverride] = useState<string | null>(null);
   const [timeframeOverride, setTimeframeOverride] = useState<string | null>(null);
   const [lookbackBars, setLookbackBars] = useState(240);
   const [selectedStrategiesOverride, setSelectedStrategiesOverride] = useState<string[] | null>(null);
 
   const instrumentOptions = useMemo(() => buildInstrumentOptions(universe), [universe]);
-  const symbolOptions = useMemo(
-    () => instrumentOptions.map((item) => item.value),
-    [instrumentOptions],
+
+  // Group options by market for <optgroup> rendering
+  const groupedOptions = useMemo(() => {
+    const groups: Record<string, typeof instrumentOptions> = {};
+    for (const item of instrumentOptions) {
+      const g = item.market || 'OTHER';
+      if (!groups[g]) groups[g] = [];
+      groups[g].push(item);
+    }
+    return groups;
+  }, [instrumentOptions]);
+
+  // Filtered list for the active market tab
+  const visibleOptions = useMemo(
+    () => marketFilter === 'ALL'
+      ? instrumentOptions
+      : instrumentOptions.filter(o => o.market === marketFilter),
+    [instrumentOptions, marketFilter],
   );
-  const timeframeOptions =
-    status?.execution_timeframes && status.execution_timeframes.length > 0
-      ? status.execution_timeframes
-      : ['3', '5', '15', '60', 'D'];
-  const availableStrategies = strategiesData?.strategies ?? [];
+
+  const symbolOptions = useMemo(() => instrumentOptions.map(i => i.value), [instrumentOptions]);
+
+  // When market tab changes, reset symbol to first in that market
+  const handleMarketFilter = (m: typeof marketFilter) => {
+    setMarketFilter(m);
+    setSymbolOverride(null);
+    setTimeframeOverride(null);
+  };
+
+  // Derive selected symbol and its market
   const defaultSymbol =
-    status?.active_symbols?.[0]
+    (marketFilter !== 'ALL'
+      ? instrumentOptions.find(o => o.market === marketFilter)?.value
+      : undefined)
+    ?? status?.active_symbols?.[0]
     ?? status?.symbols?.[0]
     ?? status?.us_symbols?.[0]
     ?? status?.crypto_symbols?.[0]
     ?? symbolOptions[0]
     ?? '';
-  const symbol = symbolOverride ?? (symbolOptions.includes(defaultSymbol) ? defaultSymbol : symbolOptions[0] ?? '');
-  const timeframe = timeframeOverride ?? status?.execution_timeframes?.[0] ?? timeframeOptions[0] ?? '';
+
+  const symbol = symbolOverride ?? (visibleOptions.some(o => o.value === defaultSymbol) ? defaultSymbol : visibleOptions[0]?.value ?? '');
+  const selectedMarket = instrumentOptions.find(o => o.value === symbol)?.market ?? marketFilter;
+
+  // Market-appropriate timeframes
+  const agentTimeframes = status?.execution_timeframes?.length
+    ? status.execution_timeframes
+    : undefined;
+  const timeframeOptions = agentTimeframes ?? MARKET_TIMEFRAMES[selectedMarket] ?? MARKET_TIMEFRAMES.ALL;
+  const timeframe = timeframeOverride ?? timeframeOptions[0] ?? '';
+
   const effectiveStrategies = selectedStrategiesOverride ?? status?.active_strategies ?? [];
+  const availableStrategies = strategiesData?.strategies ?? [];
 
   const inspectorQuery = useAgentInspector({
     symbol,
@@ -262,9 +316,11 @@ export default function AgentInputsPage() {
             </div>
             <h1 className="mt-2 text-xl font-semibold text-slate-100">Agent Input Inspector</h1>
             <p className="mt-2 text-sm text-slate-400">
-              Dedicated view of the exact candle data, freshness checks, higher-timeframe bias,
-              options context, strategy parameters, indicator snapshots, and latest signal state
-              the AI agent is using across the full watchlist universe.
+              Exact candle data, indicator snapshots, and latest signal state the agent uses —
+              across <span className="text-blue-300 font-medium">NSE/BSE</span>,{' '}
+              <span className="text-violet-300 font-medium">US equities</span>, and{' '}
+              <span className="text-amber-300 font-medium">Crypto</span> markets.
+              Timeframe options auto-adapt per market.
             </p>
           </div>
           <div className="flex items-center gap-2">
@@ -286,24 +342,67 @@ export default function AgentInputsPage() {
           </div>
         </div>
 
-        <div className="mt-5 grid gap-3 md:grid-cols-3 xl:grid-cols-4">
+        {/* Market filter tabs */}
+        <div className="mt-5 flex flex-wrap gap-2 mb-4">
+          {(['ALL', 'NSE', 'US', 'CRYPTO'] as const).map((m) => {
+            const counts: Record<string, number> = {};
+            for (const o of instrumentOptions) counts[o.market] = (counts[o.market] ?? 0) + 1;
+            const count = m === 'ALL' ? instrumentOptions.length : (counts[m] ?? 0);
+            return (
+              <button
+                key={m}
+                onClick={() => handleMarketFilter(m)}
+                className={cn(
+                  'rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors',
+                  marketFilter === m
+                    ? marketBadgeClass(m === 'ALL' ? 'NSE' : m)
+                    : 'border-slate-700 bg-slate-950/60 text-slate-400 hover:text-slate-200 hover:border-slate-600',
+                )}
+              >
+                {m}
+                <span className="ml-1.5 rounded bg-slate-800 px-1 py-0.5 text-[10px] text-slate-500">{count}</span>
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="grid gap-3 md:grid-cols-3 xl:grid-cols-4">
+          {/* Symbol — grouped optgroup by market */}
           <label className="rounded-lg border border-slate-800 bg-slate-950/60 p-3">
-            <div className="text-[10px] uppercase tracking-[0.18em] text-slate-500">Symbol</div>
+            <div className="flex items-center gap-2 text-[10px] uppercase tracking-[0.18em] text-slate-500">
+              Symbol
+              {selectedMarket && (
+                <span className={cn('rounded border px-1.5 py-0.5 text-[10px] font-bold', marketBadgeClass(selectedMarket))}>
+                  {selectedMarket}
+                </span>
+              )}
+            </div>
             <select
               value={symbol}
-              onChange={(event) => setSymbolOverride(event.target.value)}
+              onChange={(event) => { setSymbolOverride(event.target.value); setTimeframeOverride(null); }}
               className="mt-2 w-full rounded-md border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-200 outline-none focus:border-emerald-500"
             >
-              {instrumentOptions.map((item) => (
-                <option key={item.value} value={item.value}>
-                  {item.label}
-                </option>
-              ))}
+              {marketFilter === 'ALL'
+                ? Object.entries(groupedOptions).map(([grp, opts]) => (
+                    <optgroup key={grp} label={`── ${grp} ──`}>
+                      {opts.map(item => (
+                        <option key={item.value} value={item.value}>{item.label}</option>
+                      ))}
+                    </optgroup>
+                  ))
+                : visibleOptions.map(item => (
+                    <option key={item.value} value={item.value}>{item.label}</option>
+                  ))
+              }
             </select>
           </label>
 
+          {/* Timeframe — market-aware options */}
           <label className="rounded-lg border border-slate-800 bg-slate-950/60 p-3">
-            <div className="text-[10px] uppercase tracking-[0.18em] text-slate-500">Timeframe</div>
+            <div className="text-[10px] uppercase tracking-[0.18em] text-slate-500">
+              Timeframe
+              <span className="ml-1 normal-case text-slate-600">({selectedMarket})</span>
+            </div>
             <select
               value={timeframe}
               onChange={(event) => setTimeframeOverride(event.target.value)}
@@ -311,7 +410,9 @@ export default function AgentInputsPage() {
             >
               {timeframeOptions.map((item) => (
                 <option key={item} value={item}>
-                  {item}
+                  {item === '1' ? '1 min' : item === '3' ? '3 min' : item === '5' ? '5 min' :
+                   item === '15' ? '15 min' : item === '30' ? '30 min' : item === '60' ? '1 hr' :
+                   item === 'D' ? 'Daily' : item === 'W' ? 'Weekly' : item}
                 </option>
               ))}
             </select>
@@ -360,6 +461,57 @@ export default function AgentInputsPage() {
             );
           })}
         </div>
+
+        {/* Quick-jump: active symbols grouped by market */}
+        {(() => {
+          const allActive = [
+            ...(status?.active_symbols ?? []),
+            ...(status?.symbols ?? []),
+            ...(status?.us_symbols ?? []),
+            ...(status?.crypto_symbols ?? []),
+          ];
+          const unique = Array.from(new Set(allActive));
+          if (!unique.length) return null;
+
+          const byMarket: Record<string, string[]> = {};
+          for (const sym of unique) {
+            const opt = instrumentOptions.find(o => o.value === sym);
+            const mkt = opt?.market ?? (sym.startsWith('CRYPTO:') ? 'CRYPTO' : sym.startsWith('US:') ? 'US' : 'NSE');
+            if (!byMarket[mkt]) byMarket[mkt] = [];
+            if (!byMarket[mkt].includes(sym)) byMarket[mkt].push(sym);
+          }
+
+          return (
+            <div className="mt-4 space-y-2">
+              <div className="text-[10px] uppercase tracking-[0.18em] text-slate-600">Quick jump to active symbol</div>
+              {Object.entries(byMarket).map(([mkt, syms]) => (
+                <div key={mkt} className="flex flex-wrap gap-1.5 items-center">
+                  <span className={cn('rounded border px-1.5 py-0.5 text-[10px] font-bold shrink-0', marketBadgeClass(mkt))}>
+                    {mkt}
+                  </span>
+                  {syms.slice(0, 15).map(sym => {
+                    const label = sym.split(':').pop()?.split('-')[0] ?? sym;
+                    const isActive = symbol === sym;
+                    return (
+                      <button
+                        key={sym}
+                        onClick={() => { setSymbolOverride(sym); setTimeframeOverride(null); setMarketFilter(mkt as typeof marketFilter); }}
+                        className={cn(
+                          'rounded border px-2 py-0.5 text-[11px] font-mono transition-colors',
+                          isActive
+                            ? cn('font-bold', marketBadgeClass(mkt))
+                            : 'border-slate-700 bg-slate-950/60 text-slate-400 hover:text-slate-200 hover:border-slate-600',
+                        )}
+                      >
+                        {label}
+                      </button>
+                    );
+                  })}
+                </div>
+              ))}
+            </div>
+          );
+        })()}
       </section>
 
       {inspectorQuery.isError ? (
@@ -372,6 +524,39 @@ export default function AgentInputsPage() {
 
       {inspectorQuery.data ? (
         <>
+          {/* Market context banner */}
+          <section className="rounded-xl border border-slate-800 bg-slate-900/50 px-4 py-3 flex flex-wrap items-center gap-3 text-xs">
+            <span className={cn('rounded border px-2 py-1 text-xs font-bold', marketBadgeClass(selectedMarket))}>
+              {selectedMarket}
+            </span>
+            <span className="font-mono text-slate-200">{symbol}</span>
+            <span className="text-slate-600">·</span>
+            <span className="text-slate-400">Timeframe: <span className="text-slate-200 font-mono">{inspectorQuery.data.resolved_timeframe ?? timeframe}</span></span>
+            <span className="text-slate-600">·</span>
+            <span className="text-slate-400">
+              {selectedMarket === 'CRYPTO'
+                ? '24 × 7 market'
+                : selectedMarket === 'US'
+                  ? 'US session (EST)'
+                  : 'IST session'}
+            </span>
+            {selectedMarket === 'CRYPTO' && (
+              <span className="ml-auto rounded bg-amber-500/10 border border-amber-500/20 px-2 py-0.5 text-amber-300">
+                Crypto — continuous session
+              </span>
+            )}
+            {selectedMarket === 'US' && (
+              <span className="ml-auto rounded bg-violet-500/10 border border-violet-500/20 px-2 py-0.5 text-violet-300">
+                US equities · options eligible
+              </span>
+            )}
+            {(selectedMarket === 'NSE' || selectedMarket === 'BSE') && (
+              <span className="ml-auto rounded bg-blue-500/10 border border-blue-500/20 px-2 py-0.5 text-blue-300">
+                India F&O · options eligible
+              </span>
+            )}
+          </section>
+
           {inspectorQuery.data.data_source.fallback_used ? (
             <section className="rounded-xl border border-amber-900/60 bg-amber-950/20 p-4 text-sm text-amber-200">
               No live {inspectorQuery.data.timeframe} data was available for `{inspectorQuery.data.symbol}`.
