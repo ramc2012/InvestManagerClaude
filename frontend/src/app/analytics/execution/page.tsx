@@ -2,7 +2,7 @@
 
 import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { Activity, BarChart2, Zap, Clock, AlertCircle, CheckCircle2, RefreshCw } from 'lucide-react';
+import { Activity, BarChart2, Zap, Clock, AlertCircle, CheckCircle2, RefreshCw, Brain, TrendingUp, Shield, Send } from 'lucide-react';
 import { apiFetch } from '@/lib/api';
 import { cn } from '@/lib/utils';
 
@@ -51,6 +51,7 @@ interface SignalRow {
   market: string;
   order_id: string;
   trade_id: string;
+  payload?: string;
 }
 
 interface PnlRow {
@@ -81,6 +82,22 @@ function useExecSignals(hours: number, eventType: string) {
     queryFn: () => apiFetch(`/analytics/exec/signals?hours=${hours}${eventType ? `&event_type=${eventType}` : ''}&limit=200`),
     refetchInterval: 30_000,
     enabled: true,
+  });
+}
+
+function useExecBrainLog(hours: number) {
+  return useQuery<{ rows: SignalRow[]; count: number }>({
+    queryKey: ['exec-brain-log', hours],
+    queryFn: () => apiFetch(`/analytics/exec/signals?hours=${hours}&event_type=thinking&limit=50`),
+    refetchInterval: 30_000,
+  });
+}
+
+function useExecOrderLog(hours: number) {
+  return useQuery<{ rows: SignalRow[]; count: number }>({
+    queryKey: ['exec-order-log', hours],
+    queryFn: () => apiFetch(`/analytics/exec/signals?hours=${hours}&event_type=signal_generated&limit=50`),
+    refetchInterval: 30_000,
   });
 }
 
@@ -158,6 +175,88 @@ function PublisherSection({ data }: { data: ExecStatsResponse }) {
         <StatCard label="Consumer" value={c.running ? `${c.source.toUpperCase()}` : 'Off'} ok={c.running} sub={`${c.consumed} consumed`} />
         <StatCard label="Queue"    value={c.queue_depth} sub={`HWM ${c.queue_high_water}`} ok={c.queue_depth < 500} />
       </div>
+    </div>
+  );
+}
+
+function eventTypeIcon(t: string) {
+  if (t === 'thinking')        return <Brain className="h-3 w-3 text-violet-400" />;
+  if (t === 'signal_generated') return <TrendingUp className="h-3 w-3 text-blue-400" />;
+  if (t === 'risk_check_failed') return <Shield className="h-3 w-3 text-amber-400" />;
+  if (t === 'order_placed' || t === 'order_placing') return <Send className="h-3 w-3 text-emerald-400" />;
+  if (t === 'order_rejected') return <AlertCircle className="h-3 w-3 text-red-400" />;
+  return <Activity className="h-3 w-3 text-slate-400" />;
+}
+
+function BrainLogSection({ hours }: { hours: number }) {
+  const { data: thinkData, isLoading: thinkLoading } = useExecBrainLog(hours);
+  const { data: sigData, isLoading: sigLoading } = useExecOrderLog(hours);
+  const [tab, setTab] = useState<'thinking' | 'signals'>('thinking');
+
+  const rows = tab === 'thinking' ? thinkData?.rows ?? [] : sigData?.rows ?? [];
+  const count = tab === 'thinking' ? thinkData?.count ?? 0 : sigData?.count ?? 0;
+  const isLoading = tab === 'thinking' ? thinkLoading : sigLoading;
+
+  return (
+    <div className="space-y-3">
+      <div className="flex flex-wrap items-center gap-2">
+        <h3 className="text-sm font-semibold text-slate-300 flex items-center gap-2">
+          <Brain className="h-4 w-4 text-violet-400" /> Agent Brain Log
+        </h3>
+        <div className="flex gap-1">
+          {(['thinking', 'signals'] as const).map(t => (
+            <button
+              key={t}
+              onClick={() => setTab(t)}
+              className={cn(
+                'rounded-lg px-2.5 py-1 text-xs font-medium',
+                tab === t
+                  ? 'bg-violet-500/20 text-violet-300 border border-violet-500/40'
+                  : 'border border-slate-700 bg-slate-900 text-slate-400 hover:bg-slate-800'
+              )}
+            >
+              {t === 'thinking' ? '🧠 Observations' : '📈 Signals'}
+            </button>
+          ))}
+        </div>
+        {count > 0 && <span className="text-xs text-slate-500">{count} entries</span>}
+      </div>
+
+      {isLoading ? (
+        <div className="rounded-xl border border-slate-800 bg-slate-900 p-4 text-center text-sm text-slate-500">Loading…</div>
+      ) : rows.length === 0 ? (
+        <div className="rounded-xl border border-slate-800 bg-slate-900 p-6 text-center text-sm text-slate-500">
+          No {tab === 'thinking' ? 'observation summaries' : 'signals'} in the past {hours < 24 ? `${hours}h` : `${hours / 24}d`}.
+          {tab === 'thinking' && <><br /><span className="text-[11px]">Observations are emitted every N minutes when the agent is running.</span></>}
+        </div>
+      ) : (
+        <div className="rounded-xl border border-slate-800 bg-slate-900 divide-y divide-slate-800/60 max-h-72 overflow-y-auto">
+          {rows.map((row, i) => {
+            let parsed: { title?: string; message?: string; metadata?: Record<string, unknown> } = {};
+            try { parsed = JSON.parse(row.payload ?? '{}'); } catch { /* skip */ }
+            return (
+              <div key={i} className="flex gap-3 px-3 py-2.5 hover:bg-slate-800/40">
+                <div className="mt-0.5 shrink-0">{eventTypeIcon(row.event_type)}</div>
+                <div className="flex-1 min-w-0">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="text-[10px] text-slate-500 font-mono">{row.event_time?.slice(11, 19)}</span>
+                    <span className="text-xs font-medium text-slate-200 truncate">{parsed.title || row.event_type}</span>
+                    {row.symbol && (
+                      <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-400 font-mono">
+                        {row.symbol.split(':').pop()}
+                      </span>
+                    )}
+                    {row.market && <span className="text-[10px] text-slate-600">{row.market}</span>}
+                  </div>
+                  {parsed.message && (
+                    <p className="mt-0.5 text-xs text-slate-400 leading-relaxed">{parsed.message}</p>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
     </div>
   );
 }
@@ -354,6 +453,9 @@ export default function ExecutionAnalyticsPage() {
           Could not reach backend
         </div>
       )}
+
+      {/* Agent Brain Log — thinking + signals from ClickHouse */}
+      <BrainLogSection hours={hours} />
 
       {/* Signal event table */}
       <SignalsTable hours={hours} eventType={eventType} setEventType={setEventType} />

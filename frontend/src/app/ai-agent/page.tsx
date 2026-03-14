@@ -2,7 +2,8 @@
 
 import Link from 'next/link';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useMutation } from '@tanstack/react-query';
+import { useMutation, useQuery } from '@tanstack/react-query';
+import { apiFetch } from '@/lib/api';
 import {
   Brain,
   ChevronDown,
@@ -24,6 +25,9 @@ import {
   BarChart2,
   CheckCircle2,
   Clock,
+  Database,
+  Radio,
+  ExternalLink,
 } from 'lucide-react';
 import {
   useAgentStatus,
@@ -1366,6 +1370,9 @@ export default function AIAgentPage() {
                 <span className="text-xs text-red-400">{status.error}</span>
               </div>
             )}
+
+            {/* ── Execution Pipeline mini-widget ─── */}
+            <ExecPipelineMini />
           </div>
 
           {/* Telegram test result */}
@@ -1395,6 +1402,67 @@ export default function AIAgentPage() {
           )}
         </div>
       </div>
+    </div>
+  );
+}
+
+// ─── Execution Pipeline Mini Widget ───────────────────────
+
+interface ExecPipelineStats {
+  publisher: { running: boolean; nats_connected: boolean; published: number; analytics_sink: { written: number; started: boolean } };
+  consumer: { running: boolean; consumed: number };
+}
+
+function ExecPipelineMini() {
+  const { data } = useQuery<ExecPipelineStats>({
+    queryKey: ['exec-stats-agent-sidebar'],
+    queryFn: () => apiFetch('/analytics/exec/stats'),
+    refetchInterval: 20_000,
+  });
+
+  const p = data?.publisher;
+  const c = data?.consumer;
+
+  return (
+    <div className="rounded-lg border border-amber-900/40 bg-amber-950/10 p-3 space-y-2">
+      <div className="flex items-center justify-between">
+        <span className="flex items-center gap-1.5 text-xs font-semibold text-amber-300">
+          <Zap className="h-3.5 w-3.5" /> Exec Pipeline
+        </span>
+        <Link
+          href="/analytics/execution"
+          className="flex items-center gap-1 text-[10px] text-slate-500 hover:text-slate-300 transition-colors"
+        >
+          details <ExternalLink className="h-2.5 w-2.5" />
+        </Link>
+      </div>
+
+      <div className="grid grid-cols-2 gap-1.5 text-[11px]">
+        <div className="flex items-center justify-between rounded bg-slate-900 px-2 py-1">
+          <span className="flex items-center gap-1 text-slate-500"><Radio className="h-2.5 w-2.5" />NATS</span>
+          <span className={p?.nats_connected ? 'text-emerald-400' : 'text-slate-600'}>
+            {data ? (p?.nats_connected ? 'ON' : 'OFF') : '…'}
+          </span>
+        </div>
+        <div className="flex items-center justify-between rounded bg-slate-900 px-2 py-1">
+          <span className="flex items-center gap-1 text-slate-500"><Database className="h-2.5 w-2.5" />CH</span>
+          <span className={p?.analytics_sink?.started ? 'text-blue-400' : 'text-slate-600'}>
+            {data ? (p?.analytics_sink?.started ? 'ON' : 'OFF') : '…'}
+          </span>
+        </div>
+        <div className="flex items-center justify-between rounded bg-slate-900 px-2 py-1">
+          <span className="text-slate-500">Published</span>
+          <span className="text-slate-200 tabular-nums">{p?.published?.toLocaleString() ?? '—'}</span>
+        </div>
+        <div className="flex items-center justify-between rounded bg-slate-900 px-2 py-1">
+          <span className="text-slate-500">Stored</span>
+          <span className="text-slate-200 tabular-nums">{p?.analytics_sink?.written?.toLocaleString() ?? '—'}</span>
+        </div>
+      </div>
+
+      {data && !p?.running && (
+        <p className="text-[10px] text-slate-600 italic">Publisher not running — start agent first</p>
+      )}
     </div>
   );
 }
