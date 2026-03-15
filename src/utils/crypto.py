@@ -131,16 +131,19 @@ def verify_pin_hash(pin: str, pin_hash: str) -> bool:
 
 
 def generate_app_id_hash(app_id: str, secret_key: str) -> str:
-    """Generate SHA-256 hash of app_id + secret_key for Fyers API.
-    
-    This is required for Fyers refresh token API.
-    
+    """Generate SHA-256 hash of app_id:secret_key for Fyers refresh token API.
+
+    Fyers v3 validate-refresh-token endpoint requires
+    appIdHash = SHA-256( app_id + ":" + secret_key ).
+    The colon separator is mandatory — an incorrect hash causes silent
+    "Token refresh failed" errors even when the refresh token itself is valid.
+
     Args:
-        app_id: Fyers app ID
+        app_id: Fyers app / client ID
         secret_key: Fyers secret key
-        
+
     Returns:
-        Hexadecimal SHA-256 hash of concatenated app_id and secret_key
+        Hexadecimal SHA-256 hash of ``app_id:secret_key``
     """
-    combined = f"{app_id}{secret_key}"
+    combined = f"{app_id}:{secret_key}"
     return hashlib.sha256(combined.encode()).hexdigest()

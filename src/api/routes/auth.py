@@ -92,7 +92,18 @@ async def auth_status(
         )
 
     try:
-        refreshed = await asyncio.to_thread(client.try_auto_refresh_with_saved_pin, False)
+        # Only attempt silent auto-refresh if access token looks expired.
+        # Avoid calling try_auto_refresh_with_saved_pin unconditionally here
+        # because it sets the 30-second cooldown, which would block a manual
+        # /auth/auto-refresh call issued immediately after.
+        token_status = client.get_token_status()
+        refreshed = False
+        if (
+            not token_status.get("access_token_valid")
+            and token_status.get("refresh_token_valid")
+        ):
+            refreshed = await asyncio.to_thread(client.try_auto_refresh_with_saved_pin, False)
+
         profile = None
         authenticated = False
         try:
@@ -103,9 +114,8 @@ async def auth_status(
         except Exception:
             authenticated = False
 
-        if authenticated:
-            if refreshed:
-                asyncio.create_task(get_runtime_manager().restart_if_authenticated())
+        if authenticated and refreshed:
+            asyncio.create_task(get_runtime_manager().restart_if_authenticated())
         return AuthStatusResponse(
             authenticated=authenticated,
             profile=profile,

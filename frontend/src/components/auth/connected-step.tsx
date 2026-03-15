@@ -9,8 +9,9 @@ import {
   Loader2,
   AlertTriangle,
   Shield,
+  RefreshCw,
 } from 'lucide-react';
-import { useLogout, useRefreshToken, useSavePin } from '@/hooks/use-auth';
+import { useLogout, useRefreshToken, useSavePin, useAutoRefresh } from '@/hooks/use-auth';
 import type { TokenStatus } from '@/types/api';
 import { cn } from '@/lib/utils';
 
@@ -34,6 +35,7 @@ export function ConnectedStep({
   const logoutMutation = useLogout();
   const refreshMutation = useRefreshToken();
   const savePinMutation = useSavePin();
+  const autoRefreshMutation = useAutoRefresh();
 
   const [pin, setPin] = useState('');
   const [refreshPin, setRefreshPin] = useState('');
@@ -225,39 +227,67 @@ export function ConnectedStep({
         </div>
       )}
 
-      {/* Token Refresh (when access token expired but refresh available) */}
-      {tokenStatus && !tokenStatus.access_token_valid && tokenStatus.refresh_token_valid && !tokenStatus.has_saved_pin && (
-        <div className="rounded-lg border border-yellow-500/30 bg-yellow-500/5 p-4">
-          <div className="flex items-start gap-3 mb-3">
+      {/* Token Expired — always show when access token invalid but refresh token valid */}
+      {tokenStatus && !tokenStatus.access_token_valid && tokenStatus.refresh_token_valid && (
+        <div className="rounded-lg border border-yellow-500/30 bg-yellow-500/5 p-4 space-y-3">
+          <div className="flex items-start gap-3">
             <AlertTriangle className="h-5 w-5 shrink-0 text-yellow-400 mt-0.5" />
             <div>
-              <p className="text-sm font-medium text-yellow-400">Session Expired</p>
+              <p className="text-sm font-medium text-yellow-400">Access Token Expired</p>
               <p className="mt-1 text-xs text-slate-400">
-                Enter your PIN to refresh the session.
+                {tokenStatus.has_saved_pin
+                  ? 'Auto-refresh should happen automatically. Click below to force it now.'
+                  : 'Enter your Fyers PIN to get a new access token without re-logging in.'}
               </p>
             </div>
           </div>
-          <div className="flex items-center gap-2">
-            <input
-              type="password"
-              inputMode="numeric"
-              maxLength={6}
-              placeholder="FYERS PIN"
-              value={refreshPin}
-              onChange={(e) => setRefreshPin(e.target.value.replace(/\D/g, ''))}
-              className="flex-1 rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-sm text-slate-200 placeholder-slate-500 focus:border-emerald-500 focus:outline-none focus:ring-1 focus:ring-emerald-500"
-            />
+
+          {/* Auto-refresh with saved PIN */}
+          {tokenStatus.has_saved_pin && (
             <button
-              onClick={handleRefresh}
-              disabled={refreshMutation.isPending || !isValidPin(refreshPin)}
-              className="rounded-lg bg-emerald-600 px-4 py-2 text-sm font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
+              onClick={async () => {
+                const result = await autoRefreshMutation.mutateAsync();
+                if (result.success || result.refreshed) {
+                  setMessage({ type: 'success', text: 'Session restored successfully!' });
+                } else {
+                  setMessage({ type: 'error', text: result.message || 'Auto-refresh failed — enter PIN below' });
+                }
+              }}
+              disabled={autoRefreshMutation.isPending}
+              className="w-full flex items-center justify-center gap-2 rounded-lg bg-emerald-600 px-4 py-2 text-sm font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
             >
-              {refreshMutation.isPending ? (
-                <Loader2 className="h-4 w-4 animate-spin" />
-              ) : (
-                'Refresh'
-              )}
+              {autoRefreshMutation.isPending
+                ? <><Loader2 className="h-4 w-4 animate-spin" /> Restoring…</>
+                : <><RefreshCw className="h-4 w-4" /> Restore with Saved PIN</>
+              }
             </button>
+          )}
+
+          {/* Manual PIN entry — always available as fallback */}
+          <div>
+            {tokenStatus.has_saved_pin && (
+              <p className="text-[10px] text-slate-600 mb-1.5">
+                Or enter PIN manually (e.g. if saved PIN was changed):
+              </p>
+            )}
+            <div className="flex items-center gap-2">
+              <input
+                type="password"
+                inputMode="numeric"
+                maxLength={6}
+                placeholder="Fyers PIN"
+                value={refreshPin}
+                onChange={(e) => setRefreshPin(e.target.value.replace(/\D/g, ''))}
+                className="flex-1 rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-sm text-slate-200 placeholder-slate-500 focus:border-emerald-500 focus:outline-none focus:ring-1 focus:ring-emerald-500"
+              />
+              <button
+                onClick={handleRefresh}
+                disabled={refreshMutation.isPending || !isValidPin(refreshPin)}
+                className="rounded-lg bg-slate-700 px-4 py-2 text-sm font-medium text-slate-200 hover:bg-slate-600 disabled:opacity-50"
+              >
+                {refreshMutation.isPending ? <Loader2 className="h-4 w-4 animate-spin" /> : 'Refresh'}
+              </button>
+            </div>
           </div>
         </div>
       )}

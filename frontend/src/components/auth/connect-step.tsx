@@ -1,14 +1,17 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
-import { ExternalLink, Loader2, CheckCircle, Edit3, ArrowRight } from 'lucide-react';
+import { ExternalLink, Loader2, CheckCircle, Edit3, ArrowRight, RefreshCw, Shield, AlertTriangle } from 'lucide-react';
 import { useSearchParams } from 'next/navigation';
-import { useLoginUrl, useSubmitAuthCode } from '@/hooks/use-auth';
+import { useLoginUrl, useSubmitAuthCode, useAutoRefresh, useRefreshToken } from '@/hooks/use-auth';
+import type { TokenStatus } from '@/types/api';
+import { cn } from '@/lib/utils';
 
 interface ConnectStepProps {
   loginUrl: string | null;
   onComplete: () => void;
   onEditCredentials: () => void;
+  tokenStatus?: TokenStatus | null;
 }
 
 function extractAuthCode(input: string): string {
@@ -32,15 +35,54 @@ function extractAuthCode(input: string): string {
   return trimmed;
 }
 
-export function ConnectStep({ loginUrl, onComplete, onEditCredentials }: ConnectStepProps) {
+export function ConnectStep({ loginUrl, onComplete, onEditCredentials, tokenStatus }: ConnectStepProps) {
   const { refetch: fetchLoginUrl, isFetching: fetchingUrl } = useLoginUrl();
   const submitAuthCode = useSubmitAuthCode();
+  const autoRefreshMutation = useAutoRefresh();
+  const refreshTokenMutation = useRefreshToken();
   const searchParams = useSearchParams();
   const autoHandledRef = useRef(false);
 
   const [authCode, setAuthCode] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState(false);
+  const [pinInput, setPinInput] = useState('');
+  const [pinError, setPinError] = useState<string | null>(null);
+  const isValidPin = (v: string) => /^\d{4,6}$/.test(v);
+
+  const canAutoRestore = !!(tokenStatus?.refresh_token_valid && tokenStatus?.has_saved_pin);
+  const canPinRefresh   = !!(tokenStatus?.refresh_token_valid && !tokenStatus?.has_saved_pin);
+
+  const handleAutoRestore = async () => {
+    setPinError(null);
+    try {
+      const result = await autoRefreshMutation.mutateAsync();
+      if (result.success || result.refreshed) {
+        setSuccess(true);
+        setTimeout(() => onComplete(), 800);
+      } else {
+        setPinError(result.message || 'Auto-refresh failed — try PIN or re-login');
+      }
+    } catch {
+      setPinError('Auto-refresh failed — try entering your PIN below');
+    }
+  };
+
+  const handlePinRefresh = async () => {
+    if (!isValidPin(pinInput)) { setPinError('Enter a 4–6 digit PIN'); return; }
+    setPinError(null);
+    try {
+      const result = await refreshTokenMutation.mutateAsync(pinInput);
+      if (result.success) {
+        setSuccess(true);
+        setTimeout(() => onComplete(), 800);
+      } else {
+        setPinError(result.message || 'PIN refresh failed');
+      }
+    } catch {
+      setPinError('PIN refresh failed — please re-login via OAuth');
+    }
+  };
 
   const handleOpenLogin = async () => {
     if (loginUrl) {
@@ -124,8 +166,81 @@ export function ConnectStep({ loginUrl, onComplete, onEditCredentials }: Connect
 
   return (
     <div className="space-y-5">
-      <p className="text-sm text-slate-400">
-        Log in to Fyers and paste the authorization code to connect your account.
+
+      {/* ── Priority path: refresh token still valid ─────────────────────── */}
+      {(canAutoRestore || canPinRefresh) && (
+        <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/5 p-4 space-y-3">
+          <div className="flex items-start gap-3">
+            <Shield className="h-5 w-5 shrink-0 text-emerald-400 mt-0.5" />
+            <div>
+              <p className="text-sm font-semibold text-emerald-400">
+                Restore previous session
+              </p>
+              <p className="mt-0.5 text-xs text-slate-400">
+                Your refresh token is still valid
+                {tokenStatus?.refresh_token_expires_in_days != null
+                  ? ` (${Math.floor(tokenStatus.refresh_token_expires_in_days)}d left)`
+                  : ''}
+                . {canAutoRestore
+                    ? 'Click to restore automatically using your saved PIN.'
+                    : 'Enter your Fyers PIN to restore without re-logging in.'}
+              </p>
+            </div>
+          </div>
+
+          {canAutoRestore && (
+            <button
+              type="button"
+              onClick={handleAutoRestore}
+              disabled={autoRefreshMutation.isPending}
+              className="w-full flex items-center justify-center gap-2 rounded-lg bg-emerald-600 px-4 py-2 text-sm font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
+            >
+              {autoRefreshMutation.isPending
+                ? <><Loader2 className="h-4 w-4 animate-spin" /> Restoring…</>
+                : <><RefreshCw className="h-4 w-4" /> Restore Session with Saved PIN</>
+              }
+            </button>
+          )}
+
+          {canPinRefresh && (
+            <div className="flex items-center gap-2">
+              <input
+                type="password"
+                inputMode="numeric"
+                maxLength={6}
+                placeholder="Fyers PIN"
+                value={pinInput}
+                onChange={(e) => setPinInput(e.target.value.replace(/\D/g, ''))}
+                className="flex-1 rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-sm text-slate-200 placeholder-slate-500 focus:border-emerald-500 focus:outline-none focus:ring-1 focus:ring-emerald-500"
+              />
+              <button
+                type="button"
+                onClick={handlePinRefresh}
+                disabled={refreshTokenMutation.isPending || !isValidPin(pinInput)}
+                className="rounded-lg bg-emerald-600 px-4 py-2 text-sm font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
+              >
+                {refreshTokenMutation.isPending ? <Loader2 className="h-4 w-4 animate-spin" /> : 'Restore'}
+              </button>
+            </div>
+          )}
+
+          {pinError && (
+            <p className="flex items-center gap-1.5 text-xs text-red-400">
+              <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+              {pinError}
+            </p>
+          )}
+
+          <p className="text-[10px] text-slate-600">
+            If restore fails, use the OAuth flow below (takes ~30 seconds once every 15 days).
+          </p>
+        </div>
+      )}
+
+      <p className={cn('text-sm text-slate-400', (canAutoRestore || canPinRefresh) && 'opacity-60')}>
+        {(canAutoRestore || canPinRefresh)
+          ? 'Or log in fresh via OAuth:'
+          : 'Log in to Fyers and paste the authorization code to connect your account.'}
       </p>
 
       {/* Step 1: Open Fyers Login */}

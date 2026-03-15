@@ -149,9 +149,11 @@ export function useTokenStatus(enabled: boolean = true) {
     queryKey: ['token-status'],
     queryFn: () => apiFetch<TokenStatus>('/auth/token-status'),
     enabled,
-    refetchInterval: false,
-    refetchOnWindowFocus: false,
-    refetchOnReconnect: false,
+    // Re-check every 5 minutes so expired access tokens trigger the
+    // restore UI promptly without requiring a manual page reload.
+    refetchInterval: 5 * 60 * 1000,
+    refetchOnWindowFocus: true,
+    refetchOnReconnect: true,
     staleTime: 2 * 60 * 1000,
     retry: 1,
   });
