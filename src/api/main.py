@@ -44,6 +44,7 @@ from src.api.routes.agent import router as agent_router
 from src.api.routes.fractal_profile import router as fractal_profile_router
 from src.api.routes.scanner import router as scanner_router
 from src.api.routes.telemetry import router as telemetry_router
+from src.api.routes.trade_probables import router as trade_probables_router
 from src.config.constants import (
     API_V1_PREFIX,
     ALL_TIMEFRAMES,
@@ -390,6 +391,7 @@ def create_app() -> FastAPI:
     app.include_router(crypto_flow_router, prefix=API_V1_PREFIX)
     app.include_router(history_router, prefix=API_V1_PREFIX)
     app.include_router(scanner_router, prefix=API_V1_PREFIX)
+    app.include_router(trade_probables_router, prefix=API_V1_PREFIX)
     app.include_router(fractal_profile_router, prefix=API_V1_PREFIX)
     app.include_router(agent_router, prefix=API_V1_PREFIX)
     app.include_router(telemetry_router, prefix=API_V1_PREFIX)

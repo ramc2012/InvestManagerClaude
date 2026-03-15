@@ -17,6 +17,7 @@ import {
   Brain,
   CandlestickChart,
   Zap,
+  Crosshair,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { APP_INSTANCE_LABEL, APP_NAME_BASE } from '@/lib/app-brand';
@@ -36,6 +37,7 @@ const navItems = [
   { href: '/monitoring',    label: 'Monitoring',  icon: Activity },
   { href: '/ai-agent',      label: 'AI Agent',    icon: Brain },
   { href: '/analytics/execution', label: 'Exec Analytics', icon: Zap, matchPrefix: '/analytics/execution' },
+  { href: '/trade-probables', label: 'Probables', icon: Crosshair, matchPrefix: '/trade-probables' },
 ];
 
 const bottomNavItems = [
