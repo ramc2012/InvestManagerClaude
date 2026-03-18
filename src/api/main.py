@@ -2,7 +2,7 @@
 
 import asyncio
 from contextlib import asynccontextmanager
-from typing import AsyncGenerator
+from typing import Any, AsyncGenerator
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -45,6 +45,7 @@ from src.api.routes.fractal_profile import router as fractal_profile_router
 from src.api.routes.scanner import router as scanner_router
 from src.api.routes.telemetry import router as telemetry_router
 from src.api.routes.trade_probables import router as trade_probables_router
+from src.api.routes.fno_research import router as fno_research_router
 from src.config.constants import (
     API_V1_PREFIX,
     ALL_TIMEFRAMES,
@@ -171,6 +172,17 @@ async def _warm_ohlc_cache() -> None:
     await cache.warm_up(data)
 
 
+_lifespan_tasks: set[asyncio.Task] = set()
+
+
+def _spawn_lifespan(coro: Any) -> asyncio.Task:
+    """Create a background task with a strong reference so it won't be GC'd."""
+    task = asyncio.create_task(coro)
+    _lifespan_tasks.add(task)
+    task.add_done_callback(_lifespan_tasks.discard)
+    return task
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     """Application startup/shutdown lifecycle."""
@@ -181,15 +193,15 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     await apply_runtime_migrations()
 
     # Warm in-memory OHLC cache (DB → Fyers fallback)
-    asyncio.create_task(_warm_ohlc_cache())
+    _spawn_lifespan(_warm_ohlc_cache())
     # Start background data collectors and runtime services
-    asyncio.create_task(start_auto_collection())
+    _spawn_lifespan(start_auto_collection())
     runtime_manager = get_runtime_manager()
-    asyncio.create_task(runtime_manager.start())
-    asyncio.create_task(warm_global_watchlist_cache())
+    _spawn_lifespan(runtime_manager.start())
+    _spawn_lifespan(warm_global_watchlist_cache())
     # Start real-time tick aggregator (footprint/orderflow)
     aggregator = get_tick_aggregator()
-    asyncio.create_task(aggregator.start())
+    _spawn_lifespan(aggregator.start())
 
     # Phase 3: Start execution event publisher (NATS JetStream fan-out).
     # get_candle_broker() wires the aggregator bar-close callback at creation time
@@ -204,7 +216,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         except Exception as exc:
             logger.error("execution_event_publisher_start_failed", error=str(exc))
 
-    asyncio.create_task(_start_event_publisher())
+    _spawn_lifespan(_start_event_publisher())
 
     # Phase 4: Start NATS→ClickHouse analytics consumer (if enabled).
     async def _start_analytics_consumer() -> None:
@@ -216,12 +228,12 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         except Exception as exc:
             logger.error("analytics_consumer_start_failed", error=str(exc))
 
-    asyncio.create_task(_start_analytics_consumer())
+    _spawn_lifespan(_start_analytics_consumer())
     notifier = get_telegram_notifier()
     if notifier.is_configured:
-        asyncio.create_task(notifier.start())
+        _spawn_lifespan(notifier.start())
     fractal_scan_notifier = get_fractal_scan_notifier()
-    asyncio.create_task(fractal_scan_notifier.start())
+    _spawn_lifespan(fractal_scan_notifier.start())
 
     settings = get_settings()
     if settings.agent_auto_start:
@@ -242,7 +254,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             except Exception as exc:
                 logger.error("agent_auto_start_failed", error=str(exc))
 
-        asyncio.create_task(_auto_start_agent())
+        _spawn_lifespan(_auto_start_agent())
 
     # Phase 2: sub-second execution engine with Fyers order socket
     if settings.execution_engine_enabled:
@@ -300,7 +312,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             except Exception as exc:
                 logger.error("execution_engine_start_failed", error=str(exc))
 
-        asyncio.create_task(_start_execution_engine())
+        _spawn_lifespan(_start_execution_engine())
 
     yield
 
@@ -392,6 +404,7 @@ def create_app() -> FastAPI:
     app.include_router(history_router, prefix=API_V1_PREFIX)
     app.include_router(scanner_router, prefix=API_V1_PREFIX)
     app.include_router(trade_probables_router, prefix=API_V1_PREFIX)
+    app.include_router(fno_research_router, prefix=API_V1_PREFIX)
     app.include_router(fractal_profile_router, prefix=API_V1_PREFIX)
     app.include_router(agent_router, prefix=API_V1_PREFIX)
     app.include_router(telemetry_router, prefix=API_V1_PREFIX)

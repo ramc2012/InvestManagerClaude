@@ -15,6 +15,8 @@ import {
   Settings,
   CandlestickChart,
   BarChart3,
+  Layers,
+  Crosshair,
 } from 'lucide-react';
 import { useAuth } from '@/contexts/auth-context';
 import { getCurrentIST } from '@/lib/formatters';
@@ -37,6 +39,8 @@ const NAV_ITEMS = [
   { href: '/risk',       label: 'Risk',       icon: Shield },
   { href: '/ai-agent',   label: 'AI Agent',   icon: Brain },
   { href: '/monitoring', label: 'Monitoring', icon: Activity },
+  { href: '/trade-probables', label: 'Probables', icon: Crosshair, matchPrefix: '/trade-probables' },
+  { href: '/research/fno', label: 'FnO Research', icon: Layers, matchPrefix: '/research/fno' },
 ];
 
 // ─── TopNav ──────────────────────────────────────────────────────────────────

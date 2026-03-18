@@ -126,6 +126,92 @@ _RUNTIME_MIGRATION_SQL: tuple[str, ...] = (
     END $$;
     """,
     "CREATE INDEX IF NOT EXISTS idx_tick_data_1m_symbol_time ON tick_data_1m (symbol, bucket DESC)",
+    # ── FnO Research tables ───────────────────────────────────────────────
+    """
+    CREATE TABLE IF NOT EXISTS fno_research_snapshot (
+        symbol                              TEXT            NOT NULL,
+        trade_date                          DATE            NOT NULL,
+        sector                              TEXT            NOT NULL DEFAULT '',
+        sector_regime_score                 FLOAT           NOT NULL DEFAULT 0,
+        stock_vs_sector_rs_score            FLOAT           NOT NULL DEFAULT 0,
+        monthly_profile_score               FLOAT           NOT NULL DEFAULT 0,
+        weekly_profile_score                FLOAT           NOT NULL DEFAULT 0,
+        trend_expansion_score               FLOAT           NOT NULL DEFAULT 0,
+        volatility_compression_release_score FLOAT          NOT NULL DEFAULT 0,
+        liquidity_score                     FLOAT           NOT NULL DEFAULT 0,
+        composite_score                     FLOAT           NOT NULL DEFAULT 0,
+        direction                           TEXT            NOT NULL DEFAULT 'neutral',
+        short_swing_score                   FLOAT           NOT NULL DEFAULT 0,
+        swing_hourly_score                  FLOAT           NOT NULL DEFAULT 0,
+        short_swing_actionable              BOOLEAN         NOT NULL DEFAULT FALSE,
+        swing_hourly_actionable             BOOLEAN         NOT NULL DEFAULT FALSE,
+        ltp                                 FLOAT           NOT NULL DEFAULT 0,
+        atr_pct                             FLOAT           NOT NULL DEFAULT 0,
+        weekly_vah                          FLOAT,
+        weekly_val                          FLOAT,
+        weekly_poc                          FLOAT,
+        monthly_vah                         FLOAT,
+        monthly_val                         FLOAT,
+        monthly_poc                         FLOAT,
+        computed_at                         TIMESTAMPTZ     NOT NULL,
+        PRIMARY KEY (symbol, trade_date)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_fno_research_date ON fno_research_snapshot (trade_date)",
+    "CREATE INDEX IF NOT EXISTS idx_fno_research_sym_date ON fno_research_snapshot (symbol, trade_date)",
+    "CREATE INDEX IF NOT EXISTS idx_fno_research_sector ON fno_research_snapshot (sector, trade_date)",
+    """
+    CREATE TABLE IF NOT EXISTS fno_sector_snapshot (
+        sector                  TEXT            NOT NULL,
+        trade_date              DATE            NOT NULL,
+        rs_ratio                FLOAT           NOT NULL DEFAULT 100,
+        rs_momentum             FLOAT           NOT NULL DEFAULT 100,
+        rrg_quadrant            TEXT            NOT NULL DEFAULT 'Lagging',
+        regime_score            FLOAT           NOT NULL DEFAULT 0,
+        symbol_count            INT             NOT NULL DEFAULT 0,
+        basket_return_1d        FLOAT           NOT NULL DEFAULT 0,
+        basket_return_5d        FLOAT           NOT NULL DEFAULT 0,
+        computed_at             TIMESTAMPTZ     NOT NULL,
+        PRIMARY KEY (sector, trade_date)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_fno_sector_date ON fno_sector_snapshot (trade_date)",
+    """
+    CREATE TABLE IF NOT EXISTS fno_paper_position (
+        id                          BIGSERIAL       PRIMARY KEY,
+        symbol                      TEXT            NOT NULL,
+        lane                        TEXT            NOT NULL,
+        direction                   TEXT            NOT NULL,
+        entry_date                  DATE            NOT NULL,
+        entry_bar_time              TIMESTAMPTZ     NOT NULL,
+        underlying_entry_price      FLOAT           NOT NULL,
+        underlying_exit_price       FLOAT,
+        underlying_pnl_pct          FLOAT,
+        option_symbol               TEXT            NOT NULL,
+        option_entry_price          FLOAT           NOT NULL,
+        option_exit_price           FLOAT,
+        option_pnl_pct              FLOAT,
+        expiry                      DATE            NOT NULL,
+        strike                      FLOAT           NOT NULL,
+        option_type                 TEXT            NOT NULL,
+        stop_pct                    FLOAT           NOT NULL,
+        target_pct                  FLOAT           NOT NULL,
+        hard_exit_pct               FLOAT           NOT NULL,
+        max_sessions                INT             NOT NULL,
+        sessions_held               INT             NOT NULL DEFAULT 0,
+        max_favorable_excursion     FLOAT           NOT NULL DEFAULT 0,
+        max_adverse_excursion       FLOAT           NOT NULL DEFAULT 0,
+        status                      TEXT            NOT NULL DEFAULT 'open',
+        exit_reason                 TEXT,
+        exit_date                   DATE,
+        exit_bar_time               TIMESTAMPTZ,
+        created_at                  TIMESTAMPTZ     NOT NULL,
+        updated_at                  TIMESTAMPTZ     NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_fno_paper_symbol ON fno_paper_position (symbol, status)",
+    "CREATE INDEX IF NOT EXISTS idx_fno_paper_lane ON fno_paper_position (lane, status)",
+    "CREATE INDEX IF NOT EXISTS idx_fno_paper_entry_date ON fno_paper_position (entry_date)",
     """
     DO $$
     BEGIN
