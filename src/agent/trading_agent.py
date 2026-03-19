@@ -57,6 +57,7 @@ from src.strategies.directional.rsi_reversal import RSIReversalStrategy
 from src.ml.online.learning_engine import OnlineLearningEngine
 from src.ml.online.strategy_performance_tracker import StrategyPerformanceTracker
 from src.monitoring.latency import ExecutionLatencyTracker
+from src.strategies.directional.positional_insights_strategy import PositionalInsightsStrategy
 from src.strategies.directional.supertrend_strategy import SupertrendStrategy
 from src.utils.logger import get_logger
 from src.utils.market_symbols import parse_currency_context
@@ -88,6 +89,7 @@ STRATEGY_REGISTRY: Dict[str, type[BaseStrategy]] = {
     "Bollinger_MeanReversion": BollingerBandStrategy,
     "Supertrend_Breakout": SupertrendStrategy,
     "ML_Ensemble": MLEnsembleStrategy,
+    "Positional_Insights": PositionalInsightsStrategy,
 }
 
 
@@ -149,6 +151,13 @@ class AgentConfig:
     telegram_status_interval_minutes: int = 30
     # How often to emit a rich observation summary (Telegram + UI). Default 5 min.
     agent_observation_interval_minutes: int = 5
+    # ── Positional trading lane ──────────────────────────────────────────────
+    positional_enabled: bool = True
+    positional_capital: float = 500_000.0
+    positional_max_instrument_pct: float = 10.0
+    positional_holding_days: int = 20
+    positional_min_probability: float = 20.0
+    positional_min_composite_score: float = 60.0
 
 
 @dataclass(frozen=True)
@@ -254,6 +263,12 @@ class TradingAgent:
         self._warmed_symbols: set[str] = set()
         self._stale_data_keys: set[Tuple[str, str]] = set()
         self._circuit_breaker_notified = False
+
+        # ── Positional trading lane state ──────────────────────────────
+        self._positional_positions: Dict[str, Dict[str, Any]] = {}  # symbol -> position info
+        self._positional_trades: List[Dict[str, Any]] = []  # closed positional trades
+        self._positional_last_scan: Optional[datetime] = None
+        self._positional_scan_interval = timedelta(hours=4)  # scan every 4 hours
 
         # Observation window — accumulates what the agent sees + decides between summaries
         # Each entry: {"symbol", "strategy", "timeframe", "regime", "action", "reason",
@@ -711,6 +726,7 @@ class TradingAgent:
                 strategy: {market: round(value, 4) for market, value in market_rewards.items()}
                 for strategy, market_rewards in self._strategy_market_reward_ema.items()
             },
+            "positional": self.get_positional_stats(),
             "error": self._error,
         }
 
@@ -1170,6 +1186,9 @@ class TradingAgent:
 
                 # Check existing positions for exit conditions
                 await self._check_exit_conditions()
+
+                # Run positional scanner (every 4 hours)
+                await self._run_positional_scan()
 
                 # Update daily P&L
                 portfolio = self.position_manager.get_portfolio_summary()
@@ -6202,6 +6221,261 @@ class TradingAgent:
 
         except Exception as e:
             logger.warning("data_intelligence_error", error=str(e))
+
+    # ------------------------------------------------------------------
+    # Positional trading lane
+    # ------------------------------------------------------------------
+
+    async def _run_positional_scan(self) -> None:
+        """Scan for positional (5-20 day) trade opportunities using PositionalInsightsStrategy.
+
+        Runs every ``_positional_scan_interval`` (default 4 h).  Opens paper
+        positions for qualifying signals and checks existing ones for exit.
+        Wrapped in try/except so it never crashes the main loop.
+        """
+        try:
+            if not self.config.positional_enabled:
+                return
+
+            now = datetime.now(tz=IST)
+
+            # Throttle — only scan every N hours
+            if (
+                self._positional_last_scan is not None
+                and (now - self._positional_last_scan) < self._positional_scan_interval
+            ):
+                return
+
+            logger.info("positional_scan_start")
+
+            # Max positions per market based on capital allocation
+            max_instrument_capital = self.config.positional_capital * (
+                self.config.positional_max_instrument_pct / 100.0
+            )
+            max_positions_per_market = max(
+                1,
+                int(self.config.positional_capital / max_instrument_capital)
+                if max_instrument_capital > 0
+                else 10,
+            )
+
+            # ── Scan both NSE and US markets ────────────────────────────
+            for market in ("NSE", "US"):
+                try:
+                    strategy = PositionalInsightsStrategy(
+                        market=market,
+                        min_probability=self.config.positional_min_probability,
+                        min_composite_score=self.config.positional_min_composite_score,
+                    )
+                    signals = await strategy.generate_signals_async()
+
+                    # Count how many open positions we already hold in this market
+                    open_in_market = sum(
+                        1
+                        for p in self._positional_positions.values()
+                        if p.get("market") == market
+                    )
+
+                    for sig in signals:
+                        prob = sig.metadata.get("probability_5pct_5d", 0.0)
+                        composite = sig.metadata.get("composite_score", 0.0)
+
+                        # Apply agent-level thresholds
+                        if prob < self.config.positional_min_probability:
+                            continue
+                        if composite < self.config.positional_min_composite_score:
+                            continue
+
+                        # Skip if already holding this symbol
+                        if sig.symbol in self._positional_positions:
+                            continue
+
+                        # Respect per-market position cap
+                        if open_in_market >= max_positions_per_market:
+                            break
+
+                        # Open a paper position
+                        entry_price = sig.price
+                        stop_pct = (
+                            abs(entry_price - sig.stop_loss) / entry_price * 100.0
+                            if sig.stop_loss and entry_price
+                            else 3.5
+                        )
+                        target_pct = (
+                            abs(sig.target - entry_price) / entry_price * 100.0
+                            if sig.target and entry_price
+                            else 4.0
+                        )
+
+                        self._positional_positions[sig.symbol] = {
+                            "symbol": sig.symbol,
+                            "entry_price": entry_price,
+                            "entry_date": now.isoformat(),
+                            "market": market,
+                            "target_pct": round(target_pct, 2),
+                            "stop_pct": round(stop_pct, 2),
+                            "probability": round(prob, 2),
+                            "composite_score": round(composite, 2),
+                            "setups": sig.metadata.get("setup_archetypes", []),
+                            "strategy_name": sig.strategy_name,
+                            "strength": sig.strength.value if sig.strength else "moderate",
+                        }
+                        open_in_market += 1
+
+                        logger.info(
+                            "positional_paper_open",
+                            symbol=sig.symbol,
+                            market=market,
+                            entry_price=entry_price,
+                            probability=round(prob, 2),
+                            composite=round(composite, 2),
+                            target_pct=round(target_pct, 2),
+                            stop_pct=round(stop_pct, 2),
+                        )
+
+                except Exception as market_exc:
+                    logger.warning(
+                        "positional_scan_market_error",
+                        market=market,
+                        error=str(market_exc)[:300],
+                    )
+
+            # ── Check existing positions for exit ────────────────────────
+            symbols_to_close: List[str] = []
+
+            for symbol, pos in self._positional_positions.items():
+                try:
+                    entry_price = pos["entry_price"]
+                    entry_dt = datetime.fromisoformat(pos["entry_date"])
+                    holding_days = (now - entry_dt).days
+
+                    # Fetch latest price (use Yahoo for a rough LTP)
+                    current_price = await self._fetch_positional_ltp(symbol, pos["market"])
+                    if current_price is None or current_price <= 0:
+                        continue
+
+                    pnl_pct = ((current_price - entry_price) / entry_price) * 100.0
+                    exit_reason: Optional[str] = None
+
+                    # Exit condition 1: holding period exceeded
+                    if holding_days >= self.config.positional_holding_days:
+                        exit_reason = f"holding_days_exceeded ({holding_days}d)"
+
+                    # Exit condition 2: stop-loss hit
+                    elif pnl_pct <= -pos["stop_pct"]:
+                        exit_reason = f"stop_hit ({pnl_pct:.2f}%)"
+
+                    # Exit condition 3: target hit
+                    elif pnl_pct >= pos["target_pct"]:
+                        exit_reason = f"target_hit ({pnl_pct:.2f}%)"
+
+                    if exit_reason:
+                        trade_record = {
+                            **pos,
+                            "exit_price": current_price,
+                            "exit_date": now.isoformat(),
+                            "holding_days": holding_days,
+                            "pnl_pct": round(pnl_pct, 2),
+                            "exit_reason": exit_reason,
+                        }
+                        self._positional_trades.append(trade_record)
+                        symbols_to_close.append(symbol)
+
+                        logger.info(
+                            "positional_paper_close",
+                            symbol=symbol,
+                            market=pos["market"],
+                            pnl_pct=round(pnl_pct, 2),
+                            holding_days=holding_days,
+                            exit_reason=exit_reason,
+                        )
+
+                except Exception as exit_exc:
+                    logger.warning(
+                        "positional_exit_check_error",
+                        symbol=symbol,
+                        error=str(exit_exc)[:200],
+                    )
+
+            for sym in symbols_to_close:
+                self._positional_positions.pop(sym, None)
+
+            self._positional_last_scan = now
+
+            logger.info(
+                "positional_scan_complete",
+                open_positions=len(self._positional_positions),
+                total_closed=len(self._positional_trades),
+            )
+
+        except Exception as exc:
+            logger.error("positional_scan_fatal_error", error=str(exc)[:500])
+
+    async def _fetch_positional_ltp(self, symbol: str, market: str) -> Optional[float]:
+        """Best-effort last-traded-price fetch for positional exit checks."""
+        try:
+            if market == "NSE" and self.fyers_client:
+                quotes = self.fyers_client.get_quotes([symbol])
+                if quotes and quotes.get("d"):
+                    return float(quotes["d"][0].get("v", {}).get("lp", 0))
+            elif market == "US":
+                # Use Yahoo Finance for US symbols
+                ticker = symbol.replace("US:", "")
+                async with httpx.AsyncClient(timeout=10, headers=_YAHOO_HEADERS) as client:
+                    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{ticker}?range=1d&interval=1d"
+                    resp = await client.get(url)
+                    if resp.status_code == 200:
+                        data = resp.json()
+                        meta = data.get("chart", {}).get("result", [{}])[0].get("meta", {})
+                        return float(meta.get("regularMarketPrice", 0))
+        except Exception:
+            pass
+        return None
+
+    def get_positional_stats(self) -> Dict[str, Any]:
+        """Return a summary of the positional trading lane for the status API."""
+        open_positions = list(self._positional_positions.values())
+        closed_trades = self._positional_trades
+
+        total_closed = len(closed_trades)
+        total_pnl = sum(t.get("pnl_pct", 0.0) for t in closed_trades)
+        wins = sum(1 for t in closed_trades if t.get("pnl_pct", 0.0) > 0)
+        win_rate = round((wins / total_closed) * 100.0, 1) if total_closed > 0 else 0.0
+        avg_holding = (
+            round(
+                sum(t.get("holding_days", 0) for t in closed_trades) / total_closed, 1
+            )
+            if total_closed > 0
+            else 0.0
+        )
+
+        def _market_stats(mkt: str) -> Dict[str, Any]:
+            mkt_open = [p for p in open_positions if p.get("market") == mkt]
+            mkt_closed = [t for t in closed_trades if t.get("market") == mkt]
+            mkt_total = len(mkt_closed)
+            mkt_pnl = sum(t.get("pnl_pct", 0.0) for t in mkt_closed)
+            mkt_wins = sum(1 for t in mkt_closed if t.get("pnl_pct", 0.0) > 0)
+            return {
+                "open": len(mkt_open),
+                "closed": mkt_total,
+                "pnl": round(mkt_pnl, 2),
+                "win_rate": round((mkt_wins / mkt_total) * 100.0, 1) if mkt_total > 0 else 0.0,
+            }
+
+        return {
+            "enabled": self.config.positional_enabled,
+            "capital": self.config.positional_capital,
+            "open_positions": open_positions,
+            "open_count": len(self._positional_positions),
+            "closed_trades": closed_trades[-50:],
+            "total_closed": total_closed,
+            "total_pnl": round(total_pnl, 2),
+            "win_rate": win_rate,
+            "avg_holding_days": avg_holding,
+            "nse_stats": _market_stats("NSE"),
+            "us_stats": _market_stats("US"),
+            "last_scan": self._positional_last_scan.isoformat() if self._positional_last_scan else None,
+        }
 
     # ------------------------------------------------------------------
     # Helpers

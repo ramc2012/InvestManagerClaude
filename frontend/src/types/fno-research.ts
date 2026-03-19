@@ -385,3 +385,44 @@ export interface VolRegimeBucket {
   avg_ret_5d: number;   // avg forward return for signals in this bucket
   hit_rate_5pct: number; // % that hit +5% in 5d
 }
+
+// ─── US Market Types ─────────────────────────────────────────────────────────
+
+export interface USPrediction {
+  symbol: string;
+  sector: string;
+  close: number;
+  composite_score: number;
+  probability_5pct_5d: number;
+  edge_over_baseline: number;
+  confidence: 'high' | 'moderate' | 'low';
+  assessment: string;      // e.g. 'STRONG_SETUP', 'MODERATE', 'WEAK'
+  vol_regime: string;
+  strategy: string;
+  matching_setups: number;
+  action: string;
+}
+
+export interface USSectorIndex {
+  price: number;
+  change: number;
+  change_pct: number;
+  volume: number;
+  sector_name: string;
+}
+
+export interface USPipelineStatusResponse {
+  pipeline_running: boolean;
+  phase: string;
+  ingest: { done: number; total: number; current?: string } | null;
+  compute: { done: number; total: number } | null;
+  last_result: Record<string, unknown> | null;
+}
+
+export interface USPredictResponse {
+  status: string;
+  market: string;
+  total_symbols_analyzed: number;
+  setups_found: number;
+  setups: USPrediction[];
+}

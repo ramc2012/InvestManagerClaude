@@ -1,10 +1,12 @@
-"""US Stock Data Engine — Yahoo Finance fetcher for US equities.
+"""US Stock Data Engine — Finnhub + Alpha Vantage fetcher for US equities.
 
-Fetches daily OHLCV, live quotes, and sector ETF data from Yahoo Finance,
-writes to the same ClickHouse tables as the NSE engine with a "US:" symbol
-prefix to distinguish markets.
+Fetches daily OHLCV, live quotes, and sector ETF data using:
+  - Finnhub (primary) — stock/candle endpoint, quote endpoint
+  - Alpha Vantage (fallback) — TIME_SERIES_DAILY_ADJUSTED
 
-Follows the same ingestion/pipeline pattern as historical_engine.py:
+Writes to ClickHouse with market='US' and symbol prefix 'US:'.
+
+Pipeline pattern (same as NSE historical_engine.py):
   1. Sequential symbol ingestion with rate limiting
   2. Feature computation (reuses compute_features_for_symbol)
   3. Outcome labeling (reuses compute_outcome_labels)
@@ -14,12 +16,13 @@ from __future__ import annotations
 
 import asyncio
 import time
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from typing import Any
 
 import httpx
 
 from src.analysis.fno_research.clickhouse_client import FnOClickHouseClient
+from src.config.settings import get_settings
 from src.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -28,21 +31,13 @@ logger = get_logger(__name__)
 
 _US_SYMBOL_PREFIX = "US:"
 
-_YAHOO_HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
-        "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
-    ),
-    "Accept": "application/json, text/plain, */*",
-    "Referer": "https://finance.yahoo.com/",
-}
+_FINNHUB_BASE = "https://finnhub.io/api/v1"
+_AV_BASE = "https://www.alphavantage.co/query"
 
-_YAHOO_CHART_BASE = "https://query1.finance.yahoo.com/v8/finance/chart"
-_YAHOO_QUOTE_BASE = "https://query1.finance.yahoo.com/v7/finance/quote"
-
-_RATE_SLEEP = 1.0          # seconds between Yahoo API calls
-_RETRY_DELAYS = [3.0, 8.0, 20.0]
-_HTTP_TIMEOUT = httpx.Timeout(15.0, connect=8.0)
+_RATE_SLEEP = 0.35         # Finnhub free tier: 60 calls/min → ~1/sec; 0.35 is safe with bursts
+_AV_RATE_SLEEP = 0.8       # Alpha Vantage free tier: 75 calls/min
+_RETRY_DELAYS = [2.0, 5.0, 15.0]
+_HTTP_TIMEOUT = httpx.Timeout(12.0, connect=6.0)
 
 # Sector SPDR ETFs — major S&P 500 sector proxies
 _SECTOR_ETFS: dict[str, str] = {
@@ -72,14 +67,14 @@ def _get_rate_lock() -> asyncio.Lock:
     return _RATE_LOCK
 
 
-async def _rate_limited_sleep() -> None:
-    """Enforce _RATE_SLEEP seconds between consecutive Yahoo API calls."""
+async def _rate_limited_sleep(min_gap: float = _RATE_SLEEP) -> None:
+    """Enforce minimum gap between consecutive API calls."""
     global _LAST_REQUEST_TIME
     async with _get_rate_lock():
         now = time.monotonic()
         gap = now - _LAST_REQUEST_TIME
-        if gap < _RATE_SLEEP:
-            await asyncio.sleep(_RATE_SLEEP - gap)
+        if gap < min_gap:
+            await asyncio.sleep(min_gap - gap)
         _LAST_REQUEST_TIME = time.monotonic()
 
 
@@ -121,55 +116,11 @@ def _reset_us_pipeline_live(total: int) -> None:
     })
 
 
-# ── Yahoo Finance response parsing ──────────────────────────────────────────
-
-def _parse_yahoo_chart(payload: dict) -> list[list]:
-    """Parse Yahoo v8 chart response into [[timestamp, o, h, l, c, v], ...].
-
-    Returns empty list on any parsing failure.
-    """
-    chart = payload.get("chart", {}) if isinstance(payload, dict) else {}
-    results = chart.get("result", []) if isinstance(chart, dict) else []
-    if not (results and isinstance(results[0], dict)):
-        return []
-
-    result = results[0]
-    timestamps = result.get("timestamp", []) or []
-    quote_rows = (result.get("indicators", {}) or {}).get("quote", []) or []
-    if not (quote_rows and isinstance(quote_rows[0], dict)):
-        return []
-
-    quote = quote_rows[0]
-    opens = quote.get("open", []) or []
-    highs = quote.get("high", []) or []
-    lows = quote.get("low", []) or []
-    closes = quote.get("close", []) or []
-    volumes = quote.get("volume", []) or []
-
-    candles: list[list] = []
-    for idx, ts in enumerate(timestamps):
-        if idx >= len(opens) or idx >= len(closes):
-            continue
-        o = opens[idx]
-        h = highs[idx] if idx < len(highs) else None
-        l = lows[idx] if idx < len(lows) else None
-        c = closes[idx]
-        if o is None or c is None:
-            continue
-        # Some candles may have None high/low — fall back to open/close
-        if h is None:
-            h = max(o, c)
-        if l is None:
-            l = min(o, c)
-        vol = volumes[idx] if idx < len(volumes) and volumes[idx] is not None else 0
-        candles.append([int(ts), float(o), float(h), float(l), float(c), int(vol)])
-
-    return candles
-
+# ── Helpers ──────────────────────────────────────────────────────────────────
 
 def _ts_to_date(ts: int | float) -> str:
     """Convert epoch timestamp to YYYY-MM-DD string."""
-    return datetime.utcfromtimestamp(ts).strftime("%Y-%m-%d")
+    return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d")
 
 
 def _prefixed(symbol: str) -> str:
@@ -179,174 +130,355 @@ def _prefixed(symbol: str) -> str:
     return f"{_US_SYMBOL_PREFIX}{symbol}"
 
 
-# ── Core fetch functions ─────────────────────────────────────────────────────
+def _get_api_keys() -> tuple[str, str]:
+    """Return (finnhub_key, alphavantage_key) from settings."""
+    s = get_settings()
+    return (
+        str(s.finnhub_api_key or "").strip(),
+        str(s.alphavantage_api_key or "").strip(),
+    )
 
-async def fetch_us_daily_ohlcv(symbol: str, years: int = 10) -> list[list]:
-    """Fetch daily OHLCV for a US stock from Yahoo Finance.
 
-    Args:
-        symbol: Ticker symbol (e.g. "AAPL", "MSFT").
-        years: Number of years of history to fetch (max ~20).
+# ── Finnhub fetch ────────────────────────────────────────────────────────────
 
-    Returns:
-        List of [timestamp, open, high, low, close, volume] candles,
-        sorted oldest-first. Empty list on failure.
+async def _fetch_finnhub_daily(symbol: str, years: int = 10) -> list[list]:
+    """Fetch daily OHLCV from Finnhub stock/candle endpoint.
+
+    Returns list of [timestamp, open, high, low, close, volume], oldest-first.
     """
-    url = f"{_YAHOO_CHART_BASE}/{symbol}"
-    params = {"interval": "1d", "range": f"{years}y"}
+    fh_key, _ = _get_api_keys()
+    if not fh_key:
+        return []
+
+    now_utc = datetime.now(tz=timezone.utc)
+    end_ts = int(now_utc.timestamp())
+    start_ts = end_ts - (years * 365 * 24 * 3600)
 
     for attempt, delay in enumerate([0.0] + _RETRY_DELAYS):
         if delay:
-            logger.info(
-                "us_fetch_retry",
-                symbol=symbol, attempt=attempt, wait_s=delay,
-            )
             await asyncio.sleep(delay)
-
         await _rate_limited_sleep()
 
         try:
-            async with httpx.AsyncClient(
-                timeout=_HTTP_TIMEOUT, headers=_YAHOO_HEADERS
-            ) as http:
-                resp = await http.get(url, params=params)
+            async with httpx.AsyncClient(timeout=_HTTP_TIMEOUT) as http:
+                resp = await http.get(
+                    f"{_FINNHUB_BASE}/stock/candle",
+                    params={
+                        "symbol": symbol,
+                        "resolution": "D",
+                        "from": start_ts,
+                        "to": end_ts,
+                        "token": fh_key,
+                    },
+                )
 
             if resp.status_code == 429:
-                logger.warning(
-                    "us_fetch_rate_limited",
-                    symbol=symbol, attempt=attempt,
-                )
+                logger.warning("finnhub_rate_limited", symbol=symbol, attempt=attempt)
                 continue
-
             if resp.status_code >= 400:
-                logger.warning(
-                    "us_fetch_http_error",
-                    symbol=symbol, status=resp.status_code,
-                    body=resp.text[:200],
-                )
+                logger.warning("finnhub_http_error", symbol=symbol, status=resp.status_code)
                 if attempt < len(_RETRY_DELAYS):
                     continue
                 return []
 
             payload = resp.json()
-            candles = _parse_yahoo_chart(payload)
+            if not isinstance(payload, dict) or payload.get("s") != "ok":
+                logger.debug("finnhub_no_data", symbol=symbol, status=payload.get("s"))
+                return []
+
+            timestamps = payload.get("t", []) or []
+            opens = payload.get("o", []) or []
+            highs = payload.get("h", []) or []
+            lows = payload.get("l", []) or []
+            closes = payload.get("c", []) or []
+            volumes = payload.get("v", []) or []
+
+            candles: list[list] = []
+            for idx, ts in enumerate(timestamps):
+                if idx >= len(opens) or idx >= len(closes):
+                    continue
+                o, h, l, c = opens[idx], highs[idx], lows[idx], closes[idx]
+                if o is None or c is None:
+                    continue
+                vol = volumes[idx] if idx < len(volumes) and volumes[idx] is not None else 0
+                candles.append([int(ts), float(o), float(h or max(o, c)), float(l or min(o, c)), float(c), int(vol)])
+
+            candles.sort(key=lambda x: x[0])
             if candles:
-                candles.sort(key=lambda c: c[0])
-                logger.debug(
-                    "us_fetch_ok",
-                    symbol=symbol, bars=len(candles),
-                    first=_ts_to_date(candles[0][0]),
-                    last=_ts_to_date(candles[-1][0]),
-                )
-            else:
-                logger.warning("us_fetch_empty", symbol=symbol)
+                logger.debug("finnhub_ok", symbol=symbol, bars=len(candles))
             return candles
 
         except (httpx.TimeoutException, httpx.NetworkError) as exc:
-            logger.warning(
-                "us_fetch_network_error",
-                symbol=symbol, attempt=attempt, error=str(exc)[:120],
-            )
+            logger.warning("finnhub_network_error", symbol=symbol, attempt=attempt, error=str(exc)[:120])
             if attempt < len(_RETRY_DELAYS):
                 continue
             return []
         except Exception as exc:
-            logger.error(
-                "us_fetch_unexpected_error",
-                symbol=symbol, error=str(exc)[:200],
-            )
+            logger.error("finnhub_unexpected_error", symbol=symbol, error=str(exc)[:200])
             return []
 
     return []
 
 
+# ── Alpha Vantage fetch (fallback) ───────────────────────────────────────────
+
+async def _fetch_alphavantage_daily(symbol: str) -> list[list]:
+    """Fetch daily OHLCV from Alpha Vantage TIME_SERIES_DAILY (free tier).
+
+    Returns list of [timestamp, open, high, low, close, volume], oldest-first.
+    """
+    _, av_key = _get_api_keys()
+    if not av_key:
+        return []
+
+    await _rate_limited_sleep(min_gap=_AV_RATE_SLEEP)
+
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(20.0, connect=8.0)) as http:
+            resp = await http.get(
+                _AV_BASE,
+                params={
+                    "function": "TIME_SERIES_DAILY",
+                    "symbol": symbol,
+                    "outputsize": "compact",  # free tier; returns ~100 days
+                    "apikey": av_key,
+                },
+            )
+        if resp.status_code >= 400:
+            logger.warning("av_http_error", symbol=symbol, status=resp.status_code)
+            return []
+
+        payload = resp.json()
+        if not isinstance(payload, dict):
+            return []
+
+        # Check for error / rate-limit note
+        if payload.get("Error Message") or payload.get("Note") or payload.get("Information"):
+            msg = str(payload.get("Error Message") or payload.get("Note") or payload.get("Information"))[:120]
+            logger.warning("av_api_error", symbol=symbol, msg=msg)
+            return []
+
+        series = payload.get("Time Series (Daily)")
+        if not isinstance(series, dict) or not series:
+            return []
+
+        candles: list[list] = []
+        for date_str, row in series.items():
+            if not isinstance(row, dict):
+                continue
+            try:
+                ts = int(datetime.strptime(date_str, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp())
+                candles.append([
+                    ts,
+                    float(row["1. open"]),
+                    float(row["2. high"]),
+                    float(row["3. low"]),
+                    float(row["4. close"]),
+                    int(float(row.get("5. volume") or 0)),
+                ])
+            except (KeyError, ValueError):
+                continue
+
+        candles.sort(key=lambda x: x[0])
+        if candles:
+            logger.debug("av_ok", symbol=symbol, bars=len(candles))
+        return candles
+
+    except Exception as exc:
+        logger.warning("av_fetch_error", symbol=symbol, error=str(exc)[:200])
+        return []
+
+
+# ── NASDAQ API fetch (free, no API key needed) ──────────────────────────────
+
+_NASDAQ_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (compatible; InvestManager/1.0)",
+    "Accept": "application/json, text/plain, */*",
+    "Referer": "https://www.nasdaq.com/",
+}
+_US_ETF_TICKERS = {
+    "SPY", "QQQ", "IWM", "DIA",
+    "XLK", "XLF", "XLV", "XLE", "XLI", "XLP", "XLY", "XLU", "XLRE", "XLB", "XLC",
+}
+
+
+async def _fetch_nasdaq_daily(symbol: str, years: int = 10) -> list[list]:
+    """Fetch daily OHLCV from NASDAQ historical API (free, no key required).
+
+    Returns list of [timestamp, open, high, low, close, volume], oldest-first.
+    """
+    await _rate_limited_sleep(min_gap=0.5)
+
+    assetclass = "etf" if symbol in _US_ETF_TICKERS else "stocks"
+    to_date = date.today()
+    from_date = date(to_date.year - years, to_date.month, to_date.day)
+
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(15.0, connect=8.0), headers=_NASDAQ_HEADERS) as http:
+            resp = await http.get(
+                f"https://api.nasdaq.com/api/quote/{symbol}/historical",
+                params={
+                    "assetclass": assetclass,
+                    "fromdate": from_date.strftime("%Y-%m-%d"),
+                    "todate": to_date.strftime("%Y-%m-%d"),
+                    "limit": 9999,
+                },
+            )
+
+        if resp.status_code >= 400:
+            # Try alternate asset class
+            if assetclass == "stocks":
+                await _rate_limited_sleep(min_gap=0.5)
+                async with httpx.AsyncClient(timeout=httpx.Timeout(15.0, connect=8.0), headers=_NASDAQ_HEADERS) as http:
+                    resp = await http.get(
+                        f"https://api.nasdaq.com/api/quote/{symbol}/historical",
+                        params={
+                            "assetclass": "etf",
+                            "fromdate": from_date.strftime("%Y-%m-%d"),
+                            "todate": to_date.strftime("%Y-%m-%d"),
+                            "limit": 9999,
+                        },
+                    )
+                if resp.status_code >= 400:
+                    logger.warning("nasdaq_http_error", symbol=symbol, status=resp.status_code)
+                    return []
+            else:
+                logger.warning("nasdaq_http_error", symbol=symbol, status=resp.status_code)
+                return []
+
+        payload = resp.json()
+        data = payload.get("data", {}) if isinstance(payload, dict) else {}
+        trades_table = data.get("tradesTable", {}) if isinstance(data, dict) else {}
+        history_rows = trades_table.get("rows", []) if isinstance(trades_table, dict) else []
+
+        if not history_rows:
+            logger.debug("nasdaq_empty", symbol=symbol)
+            return []
+
+        candles: list[list] = []
+        for row in reversed(history_rows):  # reversed = oldest-first
+            if not isinstance(row, dict):
+                continue
+            try:
+                date_str = str(row.get("date", ""))
+                # NASDAQ date format: "03/15/2024" or "2024-03-15"
+                for fmt in ("%m/%d/%Y", "%Y-%m-%d"):
+                    try:
+                        dt = datetime.strptime(date_str, fmt).replace(tzinfo=timezone.utc)
+                        break
+                    except ValueError:
+                        continue
+                else:
+                    continue
+
+                ts = int(dt.timestamp())
+                o = float(str(row.get("open", "0")).replace("$", "").replace(",", ""))
+                h = float(str(row.get("high", "0")).replace("$", "").replace(",", ""))
+                l = float(str(row.get("low", "0")).replace("$", "").replace(",", ""))
+                c = float(str(row.get("close", "0")).replace("$", "").replace(",", ""))
+                v = int(float(str(row.get("volume", "0")).replace(",", "")))
+
+                if c <= 0:
+                    continue
+                candles.append([ts, o, h, l, c, v])
+            except (TypeError, ValueError):
+                continue
+
+        candles.sort(key=lambda x: x[0])
+        if candles:
+            logger.debug("nasdaq_ok", symbol=symbol, bars=len(candles))
+        return candles
+
+    except Exception as exc:
+        logger.warning("nasdaq_fetch_error", symbol=symbol, error=str(exc)[:200])
+        return []
+
+
+# ── Core fetch: Finnhub → Alpha Vantage fallback ────────────────────────────
+
+async def fetch_us_daily_ohlcv(symbol: str, years: int = 10) -> list[list]:
+    """Fetch daily OHLCV for a US stock.
+
+    Cascade: Finnhub → Alpha Vantage → NASDAQ API.
+
+    Returns list of [timestamp, open, high, low, close, volume], oldest-first.
+    """
+    # 1. Try Finnhub (fast, but candle endpoint may need paid plan)
+    candles = await _fetch_finnhub_daily(symbol, years=years)
+    if candles:
+        return candles
+
+    # 2. Try Alpha Vantage (free tier: 25 calls/day)
+    candles = await _fetch_alphavantage_daily(symbol)
+    if candles:
+        cutoff = int(datetime.now(tz=timezone.utc).timestamp()) - (years * 365 * 24 * 3600)
+        candles = [c for c in candles if c[0] >= cutoff]
+        if candles:
+            return candles
+
+    # 3. Fallback to NASDAQ API (free, no key needed, good for US stocks)
+    candles = await _fetch_nasdaq_daily(symbol, years=years)
+    return candles
+
+
+# ── Live quote: Finnhub /quote endpoint ──────────────────────────────────────
+
 async def fetch_us_live_quote(symbols: list[str]) -> dict[str, dict]:
-    """Batch fetch latest price data for multiple US symbols.
+    """Fetch latest price data for multiple US symbols via Finnhub /quote.
 
-    Uses Yahoo v7 quote endpoint which supports comma-separated tickers.
-
-    Args:
-        symbols: List of ticker symbols (e.g. ["AAPL", "MSFT", "GOOGL"]).
-
-    Returns:
-        Dict of symbol -> {price, change, change_pct, volume, name}.
-        Missing/failed symbols are omitted from the result.
+    Returns dict of symbol -> {price, change, change_pct, volume, name}.
     """
     if not symbols:
         return {}
 
-    await _rate_limited_sleep()
+    fh_key, _ = _get_api_keys()
+    if not fh_key:
+        logger.warning("us_quote_no_finnhub_key")
+        return {}
 
-    try:
-        async with httpx.AsyncClient(
-            timeout=_HTTP_TIMEOUT, headers=_YAHOO_HEADERS
-        ) as http:
+    out: dict[str, dict] = {}
+
+    async def _fetch_one(http: httpx.AsyncClient, sym: str) -> None:
+        await _rate_limited_sleep()
+        try:
             resp = await http.get(
-                _YAHOO_QUOTE_BASE,
-                params={"symbols": ",".join(symbols)},
+                f"{_FINNHUB_BASE}/quote",
+                params={"symbol": sym, "token": fh_key},
             )
-
-        if resp.status_code >= 400:
-            logger.warning(
-                "us_quote_http_error",
-                status=resp.status_code,
-                symbols=symbols[:5],
-            )
-            return {}
-
-        payload = resp.json()
-        rows = (
-            payload.get("quoteResponse", {}).get("result", [])
-            if isinstance(payload, dict)
-            else []
-        )
-
-        out: dict[str, dict] = {}
-        for row in rows:
-            if not isinstance(row, dict):
-                continue
-            sym = str(row.get("symbol", "")).strip().upper()
-            if not sym:
-                continue
-
-            price = row.get("regularMarketPrice")
-            if price is None:
-                continue
-
+            if resp.status_code >= 400:
+                return
+            p = resp.json()
+            if not isinstance(p, dict):
+                return
+            price = p.get("c")  # current price
+            if not price or float(price) <= 0:
+                return
+            prev_close = float(p.get("pc") or price)
+            change = float(price) - prev_close
+            change_pct = (change / prev_close * 100) if prev_close else 0
             out[sym] = {
-                "price": float(price),
-                "change": float(row.get("regularMarketChange") or 0.0),
-                "change_pct": float(row.get("regularMarketChangePercent") or 0.0),
-                "volume": int(row.get("regularMarketVolume") or 0),
-                "name": str(row.get("shortName") or sym),
+                "price": round(float(price), 2),
+                "change": round(change, 2),
+                "change_pct": round(change_pct, 2),
+                "volume": 0,  # Finnhub /quote doesn't return volume
+                "name": sym,
             }
+        except Exception:
+            pass
 
-        logger.debug("us_quote_ok", requested=len(symbols), received=len(out))
-        return out
+    # Fetch sequentially with rate limiting (Finnhub 60 calls/min on free tier)
+    async with httpx.AsyncClient(timeout=_HTTP_TIMEOUT) as http:
+        for sym in symbols:
+            await _fetch_one(http, sym)
 
-    except (httpx.TimeoutException, httpx.NetworkError) as exc:
-        logger.warning(
-            "us_quote_network_error",
-            error=str(exc)[:120],
-            symbols=symbols[:5],
-        )
-        return {}
-    except Exception as exc:
-        logger.error(
-            "us_quote_unexpected_error",
-            error=str(exc)[:200],
-        )
-        return {}
+    logger.debug("us_quote_ok", requested=len(symbols), received=len(out))
+    return out
 
 
 # ── Sector indices and benchmark helpers ─────────────────────────────────────
 
 async def fetch_us_sector_indices() -> dict[str, dict]:
-    """Fetch current prices for major US sector ETFs (XLK, XLF, XLV, etc.).
-
-    Returns:
-        Dict of ETF ticker -> {price, change, change_pct, volume, sector_name}.
-    """
+    """Fetch current prices for major US sector ETFs (XLK, XLF, XLV, etc.)."""
     etf_symbols = list(_SECTOR_ETFS.keys())
     quotes = await fetch_us_live_quote(etf_symbols)
 
@@ -363,50 +495,12 @@ async def fetch_us_sector_indices() -> dict[str, dict]:
 
 
 async def fetch_spy_benchmark(days: int = 65) -> list[list]:
-    """Fetch SPY daily OHLCV for benchmarking (default ~3 months).
-
-    Args:
-        days: Approximate number of trading days to fetch.
-
-    Returns:
-        List of [timestamp, open, high, low, close, volume] candles,
-        sorted oldest-first. Empty list on failure.
-    """
-    # Map days to Yahoo range parameter
-    if days <= 30:
-        range_str = "1mo"
-    elif days <= 65:
-        range_str = "3mo"
-    elif days <= 130:
-        range_str = "6mo"
-    elif days <= 260:
-        range_str = "1y"
-    else:
-        range_str = "2y"
-
-    await _rate_limited_sleep()
-
-    try:
-        async with httpx.AsyncClient(
-            timeout=_HTTP_TIMEOUT, headers=_YAHOO_HEADERS
-        ) as http:
-            resp = await http.get(
-                f"{_YAHOO_CHART_BASE}/SPY",
-                params={"interval": "1d", "range": range_str},
-            )
-
-        if resp.status_code >= 400:
-            logger.warning("us_spy_fetch_error", status=resp.status_code)
-            return []
-
-        candles = _parse_yahoo_chart(resp.json())
-        candles.sort(key=lambda c: c[0])
-        logger.debug("us_spy_fetch_ok", bars=len(candles))
-        return candles
-
-    except Exception as exc:
-        logger.warning("us_spy_fetch_failed", error=str(exc)[:120])
-        return []
+    """Fetch SPY daily OHLCV for benchmarking."""
+    years = max(1, days // 252 + 1)
+    candles = await fetch_us_daily_ohlcv("SPY", years=years)
+    if candles:
+        return candles[-days:]
+    return []
 
 
 # ── Ingestion pipeline ───────────────────────────────────────────────────────
@@ -418,16 +512,8 @@ async def run_us_ingestion(
 ) -> dict:
     """Ingest daily OHLCV for a list of US symbols into ClickHouse.
 
-    Sequential processing with rate limiting (1s between calls).
-    Symbols are stored with the "US:" prefix to distinguish from NSE data.
-
-    Args:
-        ch: ClickHouse client (already started).
-        symbols: List of US tickers (e.g. ["AAPL", "MSFT"]).
-        progress_cb: Optional callback(done_count, total, current_symbol).
-
-    Returns:
-        Summary dict with done/failed counts and total bars written.
+    Sequential processing with rate limiting.
+    Symbols stored with "US:" prefix to distinguish from NSE data.
     """
     total = len(symbols)
     done_count = 0
@@ -478,7 +564,7 @@ async def run_us_ingestion(
             for c in deduped
         ]
         try:
-            await ch.upsert_ohlcv(ohlcv_rows)
+            await ch.upsert_ohlcv(ohlcv_rows, market="US")
             done_count += 1
             total_bars += len(ohlcv_rows)
             _US_PIPELINE_LIVE["ingest_done"] += 1
@@ -530,13 +616,6 @@ async def run_us_pipeline(
     """Full US data pipeline: ingest -> compute features -> compute outcomes.
 
     Only one pipeline can run at a time (singleton lock).
-
-    Args:
-        ch: ClickHouse client (already started).
-        symbols: List of US tickers to process.
-
-    Returns:
-        Combined result dict with ingest and compute summaries.
     """
     lock = _get_us_ingest_lock()
     if lock.locked():
@@ -586,7 +665,7 @@ async def _run_us_pipeline_under_lock(
 
     for prefixed_sym in compute_symbols:
         try:
-            rows = await ch.get_ohlcv(prefixed_sym, "2015-01-01", date.today().isoformat())
+            rows = await ch.get_ohlcv(prefixed_sym, "2015-01-01", date.today().isoformat(), market="US")
             if len(rows) < 70:
                 logger.debug("us_compute_skip", symbol=prefixed_sym, bars=len(rows))
                 continue
@@ -595,7 +674,7 @@ async def _run_us_pipeline_under_lock(
             candles: list[list] = []
             for r in rows:
                 d = r["trade_date"]
-                ts = int(datetime.strptime(str(d), "%Y-%m-%d").timestamp())
+                ts = int(datetime.strptime(str(d), "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp())
                 candles.append([
                     ts,
                     float(r["open"]),
@@ -607,7 +686,7 @@ async def _run_us_pipeline_under_lock(
 
             # Run CPU-bound computation in thread pool
             loop = asyncio.get_running_loop()
-            feat_start = int(datetime(datetime.now().year - 5, 1, 1).timestamp())
+            feat_start = int(datetime(datetime.now().year - 5, 1, 1, tzinfo=timezone.utc).timestamp())
 
             feats = await loop.run_in_executor(
                 None, compute_features_for_symbol, prefixed_sym, candles, 10, feat_start
@@ -619,9 +698,9 @@ async def _run_us_pipeline_under_lock(
             # Write features in batches
             batch_size = 500
             for i in range(0, len(feats), batch_size):
-                await ch.upsert_features(feats[i: i + batch_size])
+                await ch.upsert_features(feats[i: i + batch_size], market="US")
             for i in range(0, len(labels), batch_size):
-                await ch.upsert_outcomes(labels[i: i + batch_size])
+                await ch.upsert_outcomes(labels[i: i + batch_size], market="US")
 
             feat_total += len(feats)
             label_total += len(labels)

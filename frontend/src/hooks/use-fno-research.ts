@@ -18,6 +18,8 @@ import type {
   VolMover,
   VolScatterPoint,
   VolRegimeBucket,
+  USPredictResponse,
+  USPipelineStatusResponse,
 } from '@/types/fno-research';
 
 const BASE = '/research/fno';
@@ -238,6 +240,96 @@ export function useFnOVolRegime() {
   return useQuery<{ buckets: VolRegimeBucket[]; interpretation: string }>({
     queryKey: ['fno', 'historical', 'vol-regime'],
     queryFn: () => apiFetch(`${BASE}/historical/vol-regime`),
+    staleTime: 300_000,
+  });
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// US Market hooks
+// ═══════════════════════════════════════════════════════════════════════════════
+
+export function useUSSectorIndices() {
+  return useQuery<{ status: string; indices: Record<string, { price: number; change: number; change_pct: number; volume: number; sector_name: string }> }>({
+    queryKey: ['us', 'sector-indices'],
+    queryFn: () => apiFetch(`${BASE}/us/sector-indices`),
+    refetchInterval: 60_000,
+    staleTime: 30_000,
+  });
+}
+
+export function useUSSymbols() {
+  return useQuery<{ total_symbols: number; total_etfs: number; sectors: Record<string, { symbols: string[]; count: number }> }>({
+    queryKey: ['us', 'symbols'],
+    queryFn: () => apiFetch(`${BASE}/us/symbols`),
+    staleTime: 600_000,
+  });
+}
+
+export function useUSPipelineStatus() {
+  return useQuery<{ pipeline_running: boolean; phase: string; ingest: any; compute: any; last_result: any }>({
+    queryKey: ['us', 'pipeline', 'status'],
+    queryFn: () => apiFetch(`${BASE}/us/pipeline/status`),
+    refetchInterval: (query) => {
+      const data = query.state.data;
+      return data?.pipeline_running ? 4_000 : 15_000;
+    },
+    staleTime: 3_000,
+  });
+}
+
+export function useUSPipelineRun() {
+  const qc = useQueryClient();
+  return useMutation<{ status: string; message: string }>({
+    mutationFn: () => apiFetch(`${BASE}/us/pipeline/run`, { method: 'POST' }),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ['us'] }),
+  });
+}
+
+export function useUSPredict(minProbability = 15, limit = 20) {
+  return useQuery<{ status: string; market: string; total_symbols_analyzed: number; setups_found: number; setups: any[] }>({
+    queryKey: ['us', 'predict', minProbability, limit],
+    queryFn: () => apiFetch(`${BASE}/us/predict?min_probability=${minProbability}&limit=${limit}`),
+    staleTime: 120_000,
+  });
+}
+
+export function useUSQuotes(symbols: string) {
+  return useQuery<{ status: string; quotes: Record<string, { price: number; change: number; change_pct: number; volume: number; name: string }> }>({
+    queryKey: ['us', 'quotes', symbols],
+    queryFn: () => apiFetch(`${BASE}/us/quotes?symbols=${encodeURIComponent(symbols)}`),
+    enabled: !!symbols,
+    refetchInterval: 60_000,
+    staleTime: 30_000,
+  });
+}
+
+// ─── US Historical: probability table ──────────────────────────────────────
+
+export function useUSProbabilityTable(scoreField = 'composite_score', direction = 'bull') {
+  return useQuery<ProbabilityTable>({
+    queryKey: ['us', 'historical', 'probability', scoreField, direction],
+    queryFn: () =>
+      apiFetch(`${BASE}/us/historical/probability?score_field=${scoreField}&direction=${direction}`),
+    staleTime: 60_000,
+  });
+}
+
+// ─── US Historical: vol regime ─────────────────────────────────────────────
+
+export function useUSVolRegime() {
+  return useQuery<{ buckets: VolRegimeBucket[]; interpretation: string }>({
+    queryKey: ['us', 'historical', 'vol-regime'],
+    queryFn: () => apiFetch(`${BASE}/us/historical/vol-regime`),
+    staleTime: 300_000,
+  });
+}
+
+// ─── US Historical: calibration ────────────────────────────────────────────
+
+export function useUSCalibration() {
+  return useQuery<{ rows: CalibrationRow[] }>({
+    queryKey: ['us', 'historical', 'calibration'],
+    queryFn: () => apiFetch(`${BASE}/us/historical/calibration`),
     staleTime: 300_000,
   });
 }

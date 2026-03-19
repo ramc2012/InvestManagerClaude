@@ -17,6 +17,7 @@ import {
   BarChart3,
   Layers,
   Crosshair,
+  Compass,
 } from 'lucide-react';
 import { useAuth } from '@/contexts/auth-context';
 import { getCurrentIST } from '@/lib/formatters';
@@ -41,6 +42,7 @@ const NAV_ITEMS = [
   { href: '/monitoring', label: 'Monitoring', icon: Activity },
   { href: '/trade-probables', label: 'Probables', icon: Crosshair, matchPrefix: '/trade-probables' },
   { href: '/research/fno', label: 'FnO Research', icon: Layers, matchPrefix: '/research/fno' },
+  { href: '/positional', label: 'Positional', icon: Compass, matchPrefix: '/positional' },
 ];
 
 // ─── TopNav ──────────────────────────────────────────────────────────────────

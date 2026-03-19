@@ -5,7 +5,7 @@ import {
   RefreshCw, TrendingUp, TrendingDown, Activity, Clock,
   Filter, ChevronRight, ChevronDown, X, BarChart3, Zap, Target,
   AlertTriangle, Database, History, FlaskConical, ArrowUpRight,
-  ArrowDownRight, Download,
+  ArrowDownRight, Download, Globe,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import {
@@ -15,12 +15,16 @@ import {
   useFnOFactorAnalysis, useFnOHistoricalMoves,
   useFnOCalibration, useFnOPipeline,
   useFnOVolMovers, useFnOVolScatter, useFnOVolRegime,
+  useUSSectorIndices, useUSSymbols, useUSPipelineStatus,
+  useUSPipelineRun, useUSPredict,
+  useUSProbabilityTable, useUSVolRegime, useUSCalibration,
 } from '@/hooks/use-fno-research';
 import type {
   FnOCandidate, FnODirection, FnOFilters, FnOLane,
   FnOPaperPosition, FnOSectorStrength, RRGQuadrant,
   ProbabilityRow, HistoricalMove, CalibrationRow, FactorQuintile,
   VolMover, VolScatterPoint, VolRegimeBucket,
+  USPrediction,
 } from '@/types/fno-research';
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -1327,18 +1331,344 @@ function FilterBar({ filters, onChange, sectors }: { filters: Partial<FnOFilters
 }
 
 // ══════════════════════════════════════════════════════════════════════════════
-// Root page with tab switcher
+// US Market Tab
 // ══════════════════════════════════════════════════════════════════════════════
 
-const TABS = [
+function USMarketTab() {
+  const { data: sectorIndices, isLoading: indicesLoading } = useUSSectorIndices();
+  const { data: usSymbols } = useUSSymbols();
+  const { data: pipelineStatus } = useUSPipelineStatus();
+  const { data: predictions, isLoading: predictLoading } = useUSPredict(10, 50);
+  const pipelineRun = useUSPipelineRun();
+
+  // Sort predictions by probability descending
+  const sortedSetups = useMemo(() => {
+    if (!predictions?.setups) return [];
+    return [...predictions.setups].sort(
+      (a: any, b: any) => (b.probability_5pct_5d ?? 0) - (a.probability_5pct_5d ?? 0)
+    );
+  }, [predictions]);
+
+  // Statistics
+  const stats = useMemo(() => {
+    if (!predictions) return null;
+    const setups = predictions.setups ?? [];
+    const strong = setups.filter((s: any) => s.assessment === 'STRONG_SETUP').length;
+    const avgProb = setups.length > 0
+      ? setups.reduce((acc: number, s: any) => acc + (s.probability_5pct_5d ?? 0), 0) / setups.length
+      : 0;
+    return {
+      totalAnalyzed: predictions.total_symbols_analyzed ?? 0,
+      setupsFound: predictions.setups_found ?? 0,
+      strongSetups: strong,
+      avgProbability: avgProb,
+    };
+  }, [predictions]);
+
+  // Assessment color helper
+  const assessmentStyle = (assessment: string) => {
+    if (assessment === 'STRONG_SETUP') return 'text-emerald-400 bg-emerald-500/10 border-emerald-500/30';
+    if (assessment === 'MODERATE')     return 'text-sky-400 bg-sky-500/10 border-sky-500/30';
+    return 'text-slate-500 bg-slate-800 border-slate-700';
+  };
+
+  return (
+    <div className="space-y-4">
+
+      {/* ── Pipeline Status ─────────────────────────────────────────────── */}
+      <Section title="US Data Pipeline" subtitle="Ingest S&P 500 data from Yahoo Finance + compute features" defaultOpen>
+        <div className="space-y-4">
+          <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
+            <StatusCard
+              label="Pipeline"
+              value={pipelineStatus ? (pipelineStatus.pipeline_running ? (pipelineStatus.phase ?? 'RUNNING').toUpperCase() : 'IDLE') : '...'}
+              sub={pipelineStatus?.pipeline_running
+                ? `${pipelineStatus.phase}: ${pipelineStatus.ingest?.done ?? 0}/${pipelineStatus.ingest?.total ?? 0}`
+                : 'ready'}
+              ok={!pipelineStatus?.pipeline_running}
+              running={pipelineStatus?.pipeline_running}
+            />
+            <StatusCard
+              label="Symbols"
+              value={String(usSymbols?.total_symbols ?? '...')}
+              sub={`${usSymbols?.total_etfs ?? 0} sector ETFs`}
+              ok={(usSymbols?.total_symbols ?? 0) > 100}
+            />
+            <StatusCard
+              label="Setups Found"
+              value={String(stats?.setupsFound ?? '...')}
+              sub={`${stats?.strongSetups ?? 0} strong`}
+              ok={(stats?.strongSetups ?? 0) > 0}
+            />
+            <StatusCard
+              label="Avg Probability"
+              value={stats ? `${stats.avgProbability.toFixed(1)}%` : '...'}
+              sub="P(+5% in 5d)"
+              ok={(stats?.avgProbability ?? 0) > 25}
+            />
+          </div>
+
+          {/* Pipeline progress bars */}
+          {pipelineStatus?.pipeline_running && pipelineStatus.ingest && (
+            <div className="space-y-1">
+              <div className="flex justify-between text-[10px] font-mono text-slate-500">
+                <span>Ingest: {pipelineStatus.ingest.done}/{pipelineStatus.ingest.total}{pipelineStatus.ingest.current ? ` - fetching ${pipelineStatus.ingest.current}` : ''}</span>
+                <span>{pipelineStatus.ingest.total > 0 ? Math.round((pipelineStatus.ingest.done / pipelineStatus.ingest.total) * 100) : 0}%</span>
+              </div>
+              <div className="h-1 w-full rounded-full bg-slate-800">
+                <div className="h-1 rounded-full bg-sky-500 transition-all duration-500"
+                  style={{ width: `${pipelineStatus.ingest.total > 0 ? Math.round((pipelineStatus.ingest.done / pipelineStatus.ingest.total) * 100) : 0}%` }} />
+              </div>
+            </div>
+          )}
+          {pipelineStatus?.pipeline_running && pipelineStatus.compute && (pipelineStatus.compute as any)?.total > 0 && (
+            <div className="space-y-1">
+              <div className="flex justify-between text-[10px] font-mono text-slate-500">
+                <span>Compute: {(pipelineStatus.compute as any).done}/{(pipelineStatus.compute as any).total} symbols</span>
+                <span>{Math.round(((pipelineStatus.compute as any).done / (pipelineStatus.compute as any).total) * 100)}%</span>
+              </div>
+              <div className="h-1 w-full rounded-full bg-slate-800">
+                <div className="h-1 rounded-full bg-emerald-500 transition-all duration-500"
+                  style={{ width: `${Math.round(((pipelineStatus.compute as any).done / (pipelineStatus.compute as any).total) * 100)}%` }} />
+              </div>
+            </div>
+          )}
+
+          <button
+            onClick={() => pipelineRun.mutate()}
+            disabled={pipelineRun.isPending || pipelineStatus?.pipeline_running}
+            className={cn('flex items-center gap-2 rounded border px-4 py-2.5 text-xs font-mono font-semibold transition-colors',
+              (pipelineRun.isPending || pipelineStatus?.pipeline_running)
+                ? 'border-slate-700 text-slate-600 cursor-not-allowed'
+                : 'border-sky-600/40 bg-sky-600/10 text-sky-400 hover:bg-sky-600/20'
+            )}
+          >
+            <Database className={cn('h-4 w-4', pipelineStatus?.pipeline_running && 'animate-pulse')} />
+            {pipelineStatus?.pipeline_running ? 'Pipeline Running...' : 'Run US Pipeline (Ingest + Compute)'}
+          </button>
+        </div>
+      </Section>
+
+      {/* ── Sector Indices Bar ──────────────────────────────────────────── */}
+      <Section title="Sector ETF Indices" subtitle="S&P sector performance" defaultOpen>
+        {indicesLoading ? (
+          <div className="flex h-16 items-center justify-center text-slate-600 text-xs">Loading sector indices...</div>
+        ) : sectorIndices?.indices && Object.keys(sectorIndices.indices).length > 0 ? (
+          <div className="flex flex-wrap gap-2">
+            {Object.entries(sectorIndices.indices)
+              .sort(([, a], [, b]) => (b.change_pct ?? 0) - (a.change_pct ?? 0))
+              .map(([etf, data]) => {
+                const pct = data.change_pct ?? 0;
+                const isPositive = pct >= 0;
+                return (
+                  <div key={etf} className={cn(
+                    'rounded border px-3 py-2 min-w-[130px]',
+                    isPositive
+                      ? 'border-emerald-500/20 bg-emerald-500/5'
+                      : 'border-red-500/20 bg-red-500/5'
+                  )}>
+                    <div className="flex items-center justify-between gap-3">
+                      <span className="text-xs font-mono font-bold text-slate-200">{etf}</span>
+                      <span className={cn('text-xs font-mono font-bold', isPositive ? 'text-emerald-400' : 'text-red-400')}>
+                        {isPositive ? '+' : ''}{pct.toFixed(2)}%
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between mt-0.5">
+                      <span className="text-[10px] font-mono text-slate-500 truncate max-w-[80px]">{data.sector_name}</span>
+                      <span className="text-[10px] font-mono text-slate-400">${data.price?.toFixed(2)}</span>
+                    </div>
+                  </div>
+                );
+              })}
+          </div>
+        ) : (
+          <div className="flex h-16 items-center justify-center text-slate-600 text-xs">No sector data. Run US Pipeline to fetch.</div>
+        )}
+      </Section>
+
+      {/* ── Statistics Summary Cards ────────────────────────────────────── */}
+      {stats && stats.totalAnalyzed > 0 && (
+        <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
+          <div className="rounded border border-slate-800 bg-slate-900/40 p-3">
+            <p className="text-[10px] font-mono text-slate-500 uppercase">Symbols Analyzed</p>
+            <p className="text-xl font-mono font-bold text-slate-200 mt-1">{stats.totalAnalyzed}</p>
+            <p className="text-[10px] font-mono text-slate-600">S&P 500 universe</p>
+          </div>
+          <div className="rounded border border-slate-800 bg-slate-900/40 p-3">
+            <p className="text-[10px] font-mono text-slate-500 uppercase">Setups Found</p>
+            <p className="text-xl font-mono font-bold text-sky-400 mt-1">{stats.setupsFound}</p>
+            <p className="text-[10px] font-mono text-slate-600">above threshold</p>
+          </div>
+          <div className="rounded border border-slate-800 bg-slate-900/40 p-3">
+            <p className="text-[10px] font-mono text-slate-500 uppercase">Strong Setups</p>
+            <p className="text-xl font-mono font-bold text-emerald-400 mt-1">{stats.strongSetups}</p>
+            <p className="text-[10px] font-mono text-slate-600">STRONG_SETUP rated</p>
+          </div>
+          <div className="rounded border border-slate-800 bg-slate-900/40 p-3">
+            <p className="text-[10px] font-mono text-slate-500 uppercase">Avg Probability</p>
+            <p className="text-xl font-mono font-bold text-amber-400 mt-1">{stats.avgProbability.toFixed(1)}%</p>
+            <p className="text-[10px] font-mono text-slate-600">P(+5% in 5 days)</p>
+          </div>
+        </div>
+      )}
+
+      {/* ── Top Predictions Table ───────────────────────────────────────── */}
+      <Section title="Top Predictions" subtitle={`Sorted by probability descending${sortedSetups.length > 0 ? ` - ${sortedSetups.length} setups` : ''}`} defaultOpen>
+        {predictLoading ? (
+          <div className="flex h-24 items-center justify-center text-slate-600 text-xs">Analyzing US symbols...</div>
+        ) : sortedSetups.length > 0 ? (
+          <div className="overflow-x-auto max-h-[600px] overflow-y-auto">
+            <table className="w-full text-[11px] font-mono">
+              <thead className="sticky top-0 bg-slate-950">
+                <tr className="border-b border-slate-800">
+                  <th className="px-2 py-2 text-left text-[10px] text-slate-500 uppercase">Symbol</th>
+                  <th className="px-2 py-2 text-left text-[10px] text-slate-500 uppercase">Sector</th>
+                  <th className="px-2 py-2 text-right text-[10px] text-slate-500 uppercase">Close</th>
+                  <th className="px-2 py-2 text-right text-[10px] text-slate-500 uppercase">Score</th>
+                  <th className="px-2 py-2 text-right text-[10px] text-emerald-500 uppercase">P(+5%)</th>
+                  <th className="px-2 py-2 text-right text-[10px] text-sky-500 uppercase">Edge</th>
+                  <th className="px-2 py-2 text-center text-[10px] text-slate-500 uppercase">Confidence</th>
+                  <th className="px-2 py-2 text-left text-[10px] text-slate-500 uppercase">Vol Regime</th>
+                  <th className="px-2 py-2 text-right text-[10px] text-slate-500 uppercase">Setups</th>
+                  <th className="px-2 py-2 text-left text-[10px] text-slate-500 uppercase">Strategy</th>
+                  <th className="px-2 py-2 text-center text-[10px] text-slate-500 uppercase">Assessment</th>
+                </tr>
+              </thead>
+              <tbody>
+                {sortedSetups.map((s: any, i: number) => {
+                  const assessment = s.assessment ?? '';
+                  const rowBg =
+                    assessment === 'STRONG_SETUP' ? 'bg-emerald-500/5' :
+                    assessment === 'MODERATE' ? '' : '';
+                  return (
+                    <tr key={`${s.symbol}-${i}`} className={cn('border-b border-slate-800/40 hover:bg-slate-800/20', rowBg)}>
+                      <td className="px-2 py-1.5 font-semibold text-slate-200">{s.symbol}</td>
+                      <td className="px-2 py-1.5 text-slate-500 text-[10px]">{s.sector}</td>
+                      <td className="px-2 py-1.5 text-right text-slate-300">${Number(s.close).toFixed(2)}</td>
+                      <td className="px-2 py-1.5 text-right"><ScoreBadge value={Number(s.composite_score)} /></td>
+                      <td className={cn('px-2 py-1.5 text-right font-bold', pctHitColor(s.probability_5pct_5d))}>
+                        {Number(s.probability_5pct_5d).toFixed(1)}%
+                      </td>
+                      <td className={cn('px-2 py-1.5 text-right', (s.edge_over_baseline ?? 0) > 0 ? 'text-emerald-400' : 'text-slate-500')}>
+                        {(s.edge_over_baseline ?? 0) > 0 ? '+' : ''}{Number(s.edge_over_baseline).toFixed(1)}%
+                      </td>
+                      <td className="px-2 py-1.5 text-center">
+                        <span className={cn('inline-flex items-center rounded border px-1.5 py-0.5 text-[10px] font-semibold',
+                          s.confidence === 'high' ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-400' :
+                          s.confidence === 'moderate' ? 'border-sky-500/40 bg-sky-500/15 text-sky-400' :
+                          'border-slate-700 bg-slate-800 text-slate-500'
+                        )}>
+                          {s.confidence}
+                        </span>
+                      </td>
+                      <td className="px-2 py-1.5 text-slate-400">{s.vol_regime}</td>
+                      <td className="px-2 py-1.5 text-right text-slate-400">{s.matching_setups ?? '—'}</td>
+                      <td className="px-2 py-1.5 text-slate-400 max-w-[140px] truncate">{s.strategy}</td>
+                      <td className="px-2 py-1.5 text-center">
+                        <span className={cn('inline-flex items-center rounded border px-1.5 py-0.5 text-[10px] font-mono font-bold', assessmentStyle(assessment))}>
+                          {assessment === 'STRONG_SETUP' ? 'STRONG' : assessment === 'MODERATE' ? 'MODERATE' : assessment || 'WEAK'}
+                        </span>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        ) : predictions?.status === 'no_data' ? (
+          <div className="rounded border border-slate-800 bg-slate-900/50 p-6 text-center">
+            <Database className="h-6 w-6 text-slate-600 mx-auto mb-2"/>
+            <p className="text-xs font-mono text-slate-500">No US historical data yet.</p>
+            <p className="text-xs font-mono text-slate-600 mt-1">Click &quot;Run US Pipeline&quot; to ingest S&amp;P 500 data from Yahoo Finance.</p>
+          </div>
+        ) : (
+          <div className="flex h-24 items-center justify-center text-slate-600 text-xs">No setups found above threshold.</div>
+        )}
+      </Section>
+
+      {/* ── Agent Trade Status (Placeholder) ────────────────────────────── */}
+      <Section title="Agent Trade Status" subtitle="US positional trading agent" defaultOpen>
+        <div className="rounded border border-sky-500/20 bg-sky-500/5 p-4">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-3">
+              <div className="flex items-center gap-2">
+                <span className="inline-block h-2.5 w-2.5 rounded-full bg-emerald-400 shadow-[0_0_8px_#34d399] animate-pulse" />
+                <span className="text-xs font-mono font-bold text-slate-200">Positional Trading: Active</span>
+              </div>
+            </div>
+            <span className="text-[10px] font-mono text-slate-600">US Market Agent</span>
+          </div>
+          <div className="grid grid-cols-2 gap-3 md:grid-cols-4 mt-4">
+            <div className="rounded border border-slate-800 bg-slate-900/60 p-2.5">
+              <p className="text-[10px] font-mono text-slate-500 uppercase">Capital Allocated</p>
+              <p className="text-sm font-mono font-bold text-slate-200 mt-0.5">$50,000</p>
+            </div>
+            <div className="rounded border border-slate-800 bg-slate-900/60 p-2.5">
+              <p className="text-[10px] font-mono text-slate-500 uppercase">Positions Open</p>
+              <p className="text-sm font-mono font-bold text-slate-200 mt-0.5">0 / 10</p>
+            </div>
+            <div className="rounded border border-slate-800 bg-slate-900/60 p-2.5">
+              <p className="text-[10px] font-mono text-slate-500 uppercase">Realized P&L</p>
+              <p className="text-sm font-mono font-bold text-slate-400 mt-0.5">$0.00</p>
+            </div>
+            <div className="rounded border border-slate-800 bg-slate-900/60 p-2.5">
+              <p className="text-[10px] font-mono text-slate-500 uppercase">Unrealized P&L</p>
+              <p className="text-sm font-mono font-bold text-slate-400 mt-0.5">$0.00</p>
+            </div>
+          </div>
+          <p className="text-[10px] font-mono text-slate-600 mt-3">
+            Agent will auto-enter positions based on STRONG_SETUP predictions with high confidence.
+            Risk management: max 5% per position, 2% portfolio stop-loss.
+          </p>
+        </div>
+      </Section>
+
+      {/* ── Universe by Sector ──────────────────────────────────────────── */}
+      {usSymbols?.sectors && (
+        <Section title="Universe by Sector" subtitle={`${usSymbols.total_symbols} equities across ${Object.keys(usSymbols.sectors).length} sectors`} defaultOpen={false}>
+          <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-2">
+            {Object.entries(usSymbols.sectors)
+              .sort(([, a], [, b]) => b.count - a.count)
+              .map(([sector, data]) => (
+              <div key={sector} className="rounded border border-slate-800 bg-slate-900/50 p-2.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-mono font-bold text-slate-300">{sector}</span>
+                  <span className="text-[10px] font-mono text-slate-500">{data.count} stocks</span>
+                </div>
+                <div className="text-[10px] font-mono text-slate-600 mt-1 truncate">
+                  {data.symbols.slice(0, 6).join(', ')}{data.symbols.length > 6 ? '...' : ''}
+                </div>
+              </div>
+            ))}
+          </div>
+        </Section>
+      )}
+    </div>
+  );
+}
+
+// ══════════════════════════════════════════════════════════════════════════════
+// Root page with market selector + tab switcher
+// ══════════════════════════════════════════════════════════════════════════════
+
+type MarketId = 'nse' | 'us';
+
+const NSE_TABS = [
   { id: 'live',       label: 'Live Research',       icon: Activity },
   { id: 'historical', label: 'Historical Analysis',  icon: History },
 ] as const;
 
-type TabId = typeof TABS[number]['id'];
+const US_TABS = [
+  { id: 'us-live',    label: 'Market Overview',     icon: Activity },
+] as const;
+
+type NseTabId = typeof NSE_TABS[number]['id'];
+type UsTabId  = typeof US_TABS[number]['id'];
 
 export default function FnOResearchPage() {
-  const [activeTab, setActiveTab] = useState<TabId>('live');
+  const [market, setMarket] = useState<MarketId>('nse');
+  const [nseTab, setNseTab] = useState<NseTabId>('live');
+  const [usTab, setUsTab]   = useState<UsTabId>('us-live');
   const { data: overview } = useFnOOverview();
 
   return (
@@ -1349,9 +1679,9 @@ export default function FnOResearchPage() {
           <div className="flex items-center gap-3">
             <BarChart3 className="h-4 w-4 text-emerald-500"/>
             <span className="font-mono text-sm font-bold text-slate-100">FnO Research</span>
-            <span className="text-xs text-slate-600 font-mono">209 Equity Universe · Two-Lane Engine</span>
+            <span className="text-xs text-slate-600 font-mono">Multi-Market Quantitative Engine</span>
           </div>
-          {overview?.bar_clock?.is_market_hours && (
+          {market === 'nse' && overview?.bar_clock?.is_market_hours && (
             <div className="hidden lg:flex items-center gap-4">
               <BarClock clock={overview.bar_clock.bar_30m} label="30m"/>
               <BarClock clock={overview.bar_clock.bar_60m} label="60m"/>
@@ -1359,32 +1689,88 @@ export default function FnOResearchPage() {
           )}
         </div>
 
-        {/* Tab bar */}
-        <div className="flex items-center gap-1 mt-3">
-          {TABS.map(tab => {
-            const Icon = tab.icon;
-            return (
-              <button
-                key={tab.id}
-                onClick={() => setActiveTab(tab.id)}
-                className={cn(
-                  'flex items-center gap-1.5 rounded px-3 py-1.5 text-xs font-mono font-medium transition-colors',
-                  activeTab === tab.id
-                    ? 'bg-slate-800 text-emerald-400'
-                    : 'text-slate-500 hover:bg-slate-900 hover:text-slate-300'
-                )}
-              >
-                <Icon className="h-3 w-3"/>
-                {tab.label}
-              </button>
-            );
-          })}
+        {/* Market selector */}
+        <div className="flex items-center gap-2 mt-3">
+          <div className="flex items-center rounded-lg border border-slate-700 bg-slate-900/60 p-0.5">
+            <button
+              onClick={() => setMarket('nse')}
+              className={cn(
+                'flex items-center gap-1.5 rounded-md px-3.5 py-1.5 text-xs font-mono font-semibold transition-all',
+                market === 'nse'
+                  ? 'bg-emerald-500/15 text-emerald-400 border border-emerald-500/30 shadow-sm'
+                  : 'text-slate-500 hover:text-slate-300 border border-transparent'
+              )}
+            >
+              <span className="text-sm">&#x1F1EE;&#x1F1F3;</span> NSE
+            </button>
+            <button
+              onClick={() => setMarket('us')}
+              className={cn(
+                'flex items-center gap-1.5 rounded-md px-3.5 py-1.5 text-xs font-mono font-semibold transition-all',
+                market === 'us'
+                  ? 'bg-sky-500/15 text-sky-400 border border-sky-500/30 shadow-sm'
+                  : 'text-slate-500 hover:text-slate-300 border border-transparent'
+              )}
+            >
+              <span className="text-sm">&#x1F1FA;&#x1F1F8;</span> US
+            </button>
+          </div>
+
+          {/* Divider */}
+          <div className="h-5 w-px bg-slate-700 mx-1" />
+
+          {/* Sub-tabs based on market */}
+          {market === 'nse' ? (
+            <div className="flex items-center gap-1">
+              {NSE_TABS.map(tab => {
+                const Icon = tab.icon;
+                return (
+                  <button
+                    key={tab.id}
+                    onClick={() => setNseTab(tab.id)}
+                    className={cn(
+                      'flex items-center gap-1.5 rounded px-3 py-1.5 text-xs font-mono font-medium transition-colors',
+                      nseTab === tab.id
+                        ? 'bg-slate-800 text-emerald-400'
+                        : 'text-slate-500 hover:bg-slate-900 hover:text-slate-300'
+                    )}
+                  >
+                    <Icon className="h-3 w-3"/>
+                    {tab.label}
+                  </button>
+                );
+              })}
+            </div>
+          ) : (
+            <div className="flex items-center gap-1">
+              {US_TABS.map(tab => {
+                const Icon = tab.icon;
+                return (
+                  <button
+                    key={tab.id}
+                    onClick={() => setUsTab(tab.id)}
+                    className={cn(
+                      'flex items-center gap-1.5 rounded px-3 py-1.5 text-xs font-mono font-medium transition-colors',
+                      usTab === tab.id
+                        ? 'bg-slate-800 text-sky-400'
+                        : 'text-slate-500 hover:bg-slate-900 hover:text-slate-300'
+                    )}
+                  >
+                    <Icon className="h-3 w-3"/>
+                    {tab.label}
+                  </button>
+                );
+              })}
+              <span className="text-[10px] font-mono text-slate-600 ml-2">S&amp;P 500 · Yahoo Finance</span>
+            </div>
+          )}
         </div>
       </div>
 
       <div className="px-6 py-5">
-        {activeTab === 'live'       && <LiveTab />}
-        {activeTab === 'historical' && <HistoricalTab />}
+        {market === 'nse' && nseTab === 'live'       && <LiveTab />}
+        {market === 'nse' && nseTab === 'historical' && <HistoricalTab />}
+        {market === 'us'  && usTab === 'us-live'     && <USMarketTab />}
       </div>
     </div>
   );

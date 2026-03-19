@@ -364,20 +364,8 @@ class FnOClickHouseClient:
         direction: str = "bull",
         market: str = "NSE",
     ) -> list[dict]:
-        """Bucket score into deciles, compute hit-rate for each move target.
-
-        Returns rows like:
-          { score_bucket, n, pct_3, pct_5, pct_10, pct_20,
-            avg_ret_3d, avg_ret_5d, avg_mfe_5d }
-        """
+        """Bucket score into deciles, compute hit-rate for each move target."""
         bucket_expr = f"floor({score_field} / 10) * 10"
-        if direction == "bull":
-            cols = "hit_3pct_bull, hit_5pct_bull, hit_10pct_bull, hit_20pct_bull"
-            ret_col = "ret_5d"
-        else:
-            cols = "hit_3pct_bear, hit_5pct_bear, hit_10pct_bear, hit_20pct_bear"
-            ret_col = "ret_5d"
-
         hit_prefix = direction
         sql = f"""
         SELECT
@@ -393,7 +381,8 @@ class FnOClickHouseClient:
             round(avg(o.mae_5d),  2)                        AS avg_mae_5d
         FROM fno_historical_features f
         JOIN fno_outcome_labels o
-          ON f.symbol = o.symbol AND f.trade_date = o.trade_date
+          ON f.market = o.market AND f.symbol = o.symbol AND f.trade_date = o.trade_date
+        WHERE f.market = '{market}'
         GROUP BY score_bucket
         ORDER BY score_bucket
         """
@@ -404,11 +393,9 @@ class FnOClickHouseClient:
         factor: str,
         direction: str = "bull",
         symbol: str | None = None,
+        market: str = "NSE",
     ) -> list[dict]:
-        """Distribution of outcomes per quintile of one factor.
-
-        Returns rows: { quintile_label, n, pct_5, avg_ret_5d, avg_mfe_5d }
-        """
+        """Distribution of outcomes per quintile of one factor."""
         where = f"AND f.symbol = '{symbol}'" if symbol else ""
         ntile_expr = f"ntile(5) OVER (ORDER BY f.{factor})"
         hit_col = f"hit_5pct_{direction}"
@@ -422,8 +409,8 @@ class FnOClickHouseClient:
                 o.mfe_5d     AS mfe
             FROM fno_historical_features f
             JOIN fno_outcome_labels o
-              ON f.symbol = o.symbol AND f.trade_date = o.trade_date
-            WHERE 1=1 {where}
+              ON f.market = o.market AND f.symbol = o.symbol AND f.trade_date = o.trade_date
+            WHERE f.market = '{market}' {where}
         )
         SELECT
             q                        AS quintile,
@@ -446,40 +433,24 @@ class FnOClickHouseClient:
         min_ret: float = 3.0,
         direction: str = "bull",
         limit: int = 200,
+        market: str = "NSE",
     ) -> list[dict]:
         """List historical big-move events with context features."""
         ret_filter = f"o.ret_5d >= {min_ret}" if direction == "bull" else f"o.ret_5d <= -{min_ret}"
         sym_filter = f"AND f.symbol = '{symbol}'" if symbol else ""
         sql = f"""
         SELECT
-            f.symbol,
-            f.trade_date,
-            f.sector,
-            f.close,
-            f.composite_score,
-            f.short_swing_score,
-            f.swing_hourly_score,
-            f.rsi_14,
-            f.adx_14,
-            f.atr_pct,
-            f.roc_5,
-            f.roc_20,
-            f.bb_width,
-            f.bb_position,
-            f.vol_ratio,
-            f.weekly_poc_pct,
-            f.monthly_poc_pct,
-            o.ret_1d,
-            o.ret_3d,
-            o.ret_5d,
-            o.ret_10d,
-            o.ret_15d,
-            o.mfe_5d,
-            o.mae_5d
+            f.symbol, f.trade_date, f.sector, f.close,
+            f.composite_score, f.short_swing_score, f.swing_hourly_score,
+            f.rsi_14, f.adx_14, f.atr_pct, f.roc_5, f.roc_20,
+            f.bb_width, f.bb_position, f.vol_ratio,
+            f.weekly_poc_pct, f.monthly_poc_pct,
+            o.ret_1d, o.ret_3d, o.ret_5d, o.ret_10d, o.ret_15d,
+            o.mfe_5d, o.mae_5d
         FROM fno_historical_features f
         JOIN fno_outcome_labels o
-          ON f.symbol = o.symbol AND f.trade_date = o.trade_date
-        WHERE {ret_filter} {sym_filter}
+          ON f.market = o.market AND f.symbol = o.symbol AND f.trade_date = o.trade_date
+        WHERE f.market = '{market}' AND {ret_filter} {sym_filter}
         ORDER BY o.ret_5d {'DESC' if direction == 'bull' else 'ASC'}
         LIMIT {limit}
         """
@@ -489,62 +460,23 @@ class FnOClickHouseClient:
         self,
         symbol: str,
         from_date: str = "2015-01-01",
+        market: str = "NSE",
     ) -> list[dict]:
         """Full feature + outcome history for one symbol (for chart rendering)."""
         sql = f"""
         SELECT
-            f.trade_date,
-            f.close,
-            f.composite_score,
-            f.short_swing_score,
-            f.swing_hourly_score,
-            f.rsi_14,
-            f.adx_14,
-            f.atr_pct,
-            f.vol_ratio,
-            f.bb_width,
-            f.bb_position,
-            o.ret_5d,
-            o.mfe_5d,
-            o.mae_5d,
-            o.hit_5pct_bull,
-            o.hit_5pct_bear
+            f.trade_date, f.close,
+            f.composite_score, f.short_swing_score, f.swing_hourly_score,
+            f.rsi_14, f.adx_14, f.atr_pct, f.vol_ratio,
+            f.bb_width, f.bb_position,
+            o.ret_5d, o.mfe_5d, o.mae_5d,
+            o.hit_5pct_bull, o.hit_5pct_bear
         FROM fno_historical_features f
         LEFT JOIN fno_outcome_labels o
-          ON f.symbol = o.symbol AND f.trade_date = o.trade_date
-        WHERE f.symbol = '{symbol}' AND f.trade_date >= '{from_date}'
+          ON f.market = o.market AND f.symbol = o.symbol AND f.trade_date = o.trade_date
+        WHERE f.market = '{market}' AND f.symbol = '{symbol}' AND f.trade_date >= '{from_date}'
         ORDER BY f.trade_date
         """
-        return await self._query(sql)
-
-    async def score_calibration(self) -> list[dict]:
-        """Weight calibration helper.
-
-        Returns Pearson-like correlation of each factor with 5d forward return,
-        plus mean factor value on days that led to 5%+ moves.
-        Useful for re-weighting the ranking model.
-        """
-        # Build one row per factor. ClickHouse doesn't allow ORDER BY on a
-        # UNION ALL column alias at the same query level, so we wrap in a
-        # subquery and sort in the outer SELECT.
-        factors = [
-            'rsi_14', 'adx_14', 'roc_5', 'roc_20',
-            'bb_width', 'vol_ratio', 'weekly_poc_pct', 'monthly_poc_pct',
-        ]
-        branches = []
-        for col in factors:
-            branches.append(
-                f"SELECT '{col}' AS factor,"
-                f" round(corr(f.{col}, o.ret_5d), 4) AS corr_ret5d,"
-                f" round(avg(f.{col}), 2) AS global_mean,"
-                f" round(avgIf(f.{col}, o.hit_5pct_bull = 1), 2) AS mean_on_5pct_bull,"
-                f" round(avgIf(f.{col}, o.hit_5pct_bear = 1), 2) AS mean_on_5pct_bear"
-                f" FROM fno_historical_features AS f"
-                f" INNER JOIN fno_outcome_labels AS o"
-                f" ON f.symbol = o.symbol AND f.trade_date = o.trade_date"
-            )
-        inner = "\nUNION ALL\n".join(branches)
-        sql = f"SELECT * FROM (\n{inner}\n) ORDER BY abs(corr_ret5d) DESC"
         return await self._query(sql)
 
     async def vol_adjusted_movers(
@@ -553,43 +485,23 @@ class FnOClickHouseClient:
         direction: str = 'bull',
         limit: int = 200,
         from_date: str = '2018-01-01',
+        market: str = "NSE",
     ) -> list[dict]:
-        """Return historical events where the 5d move exceeded min_sigma standard deviations.
-
-        move_sigma_5d = ret_5d / (hv_20/sqrt(252)*sqrt(5))
-        A value of 2 means the stock moved 2× its expected 5-day sigma — a genuinely
-        large move relative to its own volatility. These are the high-efficiency trades.
-
-        Low-vol stocks with big sigma moves are the sweet spot for options buyers.
-        """
+        """Return historical events where the 5d move exceeded min_sigma standard deviations."""
         sign = '>= ' if direction == 'bull' else '<= -'
         sigma_filter = f"o.move_sigma_5d {sign}{min_sigma}"
         sql = f"""
         SELECT
-            f.symbol,
-            f.trade_date,
-            f.sector,
-            f.close,
-            f.composite_score,
-            f.short_swing_score,
-            f.swing_hourly_score,
-            f.hv_5,
-            f.hv_20,
-            f.hv_60,
-            f.vol_regime,
-            f.rsi_14,
-            f.adx_14,
-            f.bb_width,
-            f.atr_pct,
-            o.ret_5d,
-            o.ret_10d,
-            o.mfe_5d,
-            o.mae_5d,
-            o.move_sigma_5d
+            f.symbol, f.trade_date, f.sector, f.close,
+            f.composite_score, f.short_swing_score, f.swing_hourly_score,
+            f.hv_5, f.hv_20, f.hv_60, f.vol_regime,
+            f.rsi_14, f.adx_14, f.bb_width, f.atr_pct,
+            o.ret_5d, o.ret_10d, o.mfe_5d, o.mae_5d, o.move_sigma_5d
         FROM fno_historical_features AS f
         INNER JOIN fno_outcome_labels AS o
-            ON f.symbol = o.symbol AND f.trade_date = o.trade_date
-        WHERE {sigma_filter}
+            ON f.market = o.market AND f.symbol = o.symbol AND f.trade_date = o.trade_date
+        WHERE f.market = '{market}'
+          AND {sigma_filter}
           AND o.ret_5d IS NOT NULL
           AND f.hv_20 > 0
           AND f.trade_date >= '{from_date}'
@@ -602,48 +514,30 @@ class FnOClickHouseClient:
         self,
         from_date: str = '2018-01-01',
         limit: int = 5000,
+        market: str = "NSE",
     ) -> list[dict]:
-        """Scatter-plot data: HV20 (x) vs 5d return (y), coloured by sigma move.
-
-        Each point represents one historical trading signal (both bull and bear).
-        Low HV + high return = the options-efficient 'sweet spot' quadrant.
-        Displayed as an SVG scatter chart in the UI.
-        """
+        """Scatter-plot data: HV20 (x) vs 5d return (y), coloured by sigma move."""
         sql = f"""
         SELECT
-            f.symbol,
-            f.trade_date,
-            f.sector,
+            f.symbol, f.trade_date, f.sector,
             round(f.hv_20, 2)           AS hv_20,
             round(o.ret_5d, 2)          AS ret_5d,
             round(o.move_sigma_5d, 2)   AS move_sigma_5d
         FROM fno_historical_features AS f
         INNER JOIN fno_outcome_labels AS o
-            ON f.symbol = o.symbol AND f.trade_date = o.trade_date
-        WHERE f.hv_20 > 0
-          AND f.hv_20 < 120
-          AND o.ret_5d IS NOT NULL
-          AND abs(o.ret_5d) < 40
+            ON f.market = o.market AND f.symbol = o.symbol AND f.trade_date = o.trade_date
+        WHERE f.market = '{market}'
+          AND f.hv_20 > 0 AND f.hv_20 < 120
+          AND o.ret_5d IS NOT NULL AND abs(o.ret_5d) < 40
           AND f.trade_date >= '{from_date}'
         ORDER BY rand()
         LIMIT {limit}
         """
         return await self._query(sql)
 
-    async def vol_regime_distribution(self) -> list[dict]:
-        """Distribution of vol_regime buckets across the universe with forward-return stats.
-
-        vol_regime = hv_20 / hv_60.  Buckets:
-          <0.7  = deep contraction  (cheap options, best breakout window)
-          0.7-0.9 = mild contraction (prime swing setup zone)
-          0.9-1.1 = neutral
-          1.1-1.3 = mild expansion (momentum phase)
-          >1.3  = high expansion (options expensive, risk of mean-reversion)
-
-        Returns fields matching the VolRegimeBucket TypeScript type:
-          bucket, count, pct_of_universe, avg_ret_5d, hit_rate_5pct
-        """
-        sql = """
+    async def vol_regime_distribution(self, market: str = "NSE") -> list[dict]:
+        """Distribution of vol_regime buckets across the universe with forward-return stats."""
+        sql = f"""
         SELECT
             multiIf(
                 f.vol_regime < 0.7,  '<0.7',
@@ -658,23 +552,16 @@ class FnOClickHouseClient:
             round(countIf(o.hit_5pct_bull = 1) * 100.0 / count(), 1) AS hit_rate_5pct
         FROM fno_historical_features AS f
         INNER JOIN fno_outcome_labels AS o
-            ON f.symbol = o.symbol AND f.trade_date = o.trade_date
-        WHERE o.ret_5d IS NOT NULL AND f.hv_20 > 0 AND f.vol_regime > 0
+            ON f.market = o.market AND f.symbol = o.symbol AND f.trade_date = o.trade_date
+        WHERE f.market = '{market}'
+          AND o.ret_5d IS NOT NULL AND f.hv_20 > 0 AND f.vol_regime > 0
         GROUP BY bucket
         ORDER BY bucket
         """
         return await self._query(sql)
 
-    async def score_calibration(self) -> list[dict]:
-        """Weight calibration helper — now includes HV factors.
-
-        Returns Pearson correlation of each factor with 5d forward return,
-        plus mean factor value on days that led to 5%+ moves.
-        Useful for re-weighting the ranking model.
-        """
-        # Build one row per factor. ClickHouse doesn't allow ORDER BY on a
-        # UNION ALL column alias at the same query level, so we wrap in a
-        # subquery and sort in the outer SELECT.
+    async def score_calibration(self, market: str = "NSE") -> list[dict]:
+        """Weight calibration helper — includes HV factors."""
         factors = [
             'rsi_14', 'adx_14', 'roc_5', 'roc_20',
             'bb_width', 'vol_ratio', 'hv_20', 'vol_regime',
@@ -690,7 +577,8 @@ class FnOClickHouseClient:
                 f" round(avgIf(f.{col}, o.hit_5pct_bear = 1), 2) AS mean_on_5pct_bear"
                 f" FROM fno_historical_features AS f"
                 f" INNER JOIN fno_outcome_labels AS o"
-                f" ON f.symbol = o.symbol AND f.trade_date = o.trade_date"
+                f" ON f.market = o.market AND f.symbol = o.symbol AND f.trade_date = o.trade_date"
+                f" WHERE f.market = '{market}'"
             )
         inner = "\nUNION ALL\n".join(branches)
         sql = f"SELECT * FROM (\n{inner}\n) ORDER BY abs(corr_ret5d) DESC"

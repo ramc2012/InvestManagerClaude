@@ -4,6 +4,9 @@ from __future__ import annotations
 
 from typing import Iterable
 
+from src.config.fno_constants import FNO_SYMBOLS as _FNO_SYMBOLS
+from src.config.us_constants import US_SYMBOLS as _US_SYMBOLS, SECTOR_ETF_SYMBOLS as _SECTOR_ETF_SYMBOLS
+
 NIFTY_SYMBOL = "NSE:NIFTY50-INDEX"
 BANKNIFTY_SYMBOL = "NSE:NIFTYBANK-INDEX"
 SENSEX_SYMBOL = "BSE:SENSEX-INDEX"
@@ -46,26 +49,27 @@ NIFTY50_WATCHLIST_SYMBOLS: list[str] = [
     "NSE:ADANIENT-EQ", "NSE:ASIANPAINT-EQ", "NSE:TITAN-EQ",
 ]
 
+# All 209 FnO equity symbols formatted as NSE:SYMBOL-EQ, plus indices.
+_ALL_FNO_EQ = [f"NSE:{s}-EQ" for s in _FNO_SYMBOLS]
+
 DEFAULT_AGENT_NSE_SYMBOLS: list[str] = [
     NIFTY_SYMBOL,
     BANKNIFTY_SYMBOL,
     FINNIFTY_SYMBOL,
     MIDCPNIFTY_SYMBOL,
     SENSEX_SYMBOL,
-    *NIFTY50_WATCHLIST_SYMBOLS,
+    *_ALL_FNO_EQ,
 ]
+
+# All 192 US equities + 11 sector ETFs + benchmark ETFs, formatted as US:TICKER.
+_ALL_US_TICKERS = [f"US:{s}" for s in _US_SYMBOLS] + [f"US:{s}" for s in _SECTOR_ETF_SYMBOLS]
 
 DEFAULT_AGENT_US_SYMBOLS: list[str] = [
     "US:SPY",
     "US:QQQ",
     "US:DIA",
     "US:IWM",
-    "US:AAPL",
-    "US:AMZN",
-    "US:JPM",
-    "US:XOM",
-    "US:UNH",
-    "US:CAT",
+    *_ALL_US_TICKERS,
 ]
 
 DEFAULT_AGENT_CRYPTO_SYMBOLS: list[str] = [

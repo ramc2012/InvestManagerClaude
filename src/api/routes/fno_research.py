@@ -45,6 +45,13 @@ from src.analysis.fno_research.historical_engine import (
     run_pipeline,
     get_pipeline_live_progress,
 )
+from src.analysis.fno_research.us_data_engine import (
+    run_us_pipeline,
+    fetch_us_sector_indices,
+    fetch_us_live_quote,
+    get_us_pipeline_live_progress,
+)
+from src.config.us_constants import US_SYMBOLS, SECTOR_ETF_SYMBOLS, US_EQUITY, ALL_US
 from src.api.dependencies import get_fyers_client
 from src.config.fno_constants import EQUITY_FNO, SECTORS, get_instrument
 from src.config.market_hours import IST
@@ -1163,6 +1170,7 @@ async def get_historical_status() -> dict[str, Any]:
 async def get_probability_table(
     score_field: str = Query("composite_score", description="composite_score / short_swing_score / swing_hourly_score"),
     direction:   str = Query("bull", description="bull or bear"),
+    market:      str = Query("NSE", description="NSE or US"),
 ) -> dict[str, Any]:
     """Score bucket → historical hit-rate probability table.
 
@@ -1176,7 +1184,7 @@ async def get_probability_table(
         raise HTTPException(400, "direction must be 'bull' or 'bear'")
     try:
         ch   = await _ensure_ch()
-        rows = await ch.probability_table(score_field=score_field, direction=direction)
+        rows = await ch.probability_table(score_field=score_field, direction=direction, market=market)
         return {
             "score_field": score_field,
             "direction":   direction,
@@ -1199,13 +1207,9 @@ async def get_factor_analysis(
     factor:    str         = Query("rsi_14"),
     direction: str         = Query("bull"),
     symbol:    str | None  = Query(None),
+    market:    str         = Query("NSE", description="NSE or US"),
 ) -> dict[str, Any]:
-    """Quintile distribution of one factor vs 5-day forward outcome.
-
-    Shows the 5 quintile buckets (Q1=lowest, Q5=highest) for the chosen
-    factor and what hit-rate each quintile historically produced.
-    Useful for verifying that higher scores = better outcomes.
-    """
+    """Quintile distribution of one factor vs 5-day forward outcome."""
     valid = {
         "rsi_14", "adx_14", "roc_5", "roc_20", "bb_width",
         "bb_position", "vol_ratio", "weekly_poc_pct", "monthly_poc_pct",
@@ -1216,7 +1220,7 @@ async def get_factor_analysis(
         raise HTTPException(400, f"factor must be one of {sorted(valid)}")
     try:
         ch   = await _ensure_ch()
-        rows = await ch.factor_analysis(factor=factor, direction=direction, symbol=symbol)
+        rows = await ch.factor_analysis(factor=factor, direction=direction, symbol=symbol, market=market)
         return {"factor": factor, "direction": direction, "symbol": symbol, "quintiles": rows}
     except Exception as exc:
         raise HTTPException(502, f"ClickHouse query failed: {exc}")
@@ -1230,15 +1234,12 @@ async def get_historical_moves(
     min_ret:   float      = Query(3.0, description="Minimum 5-day return % to qualify as a big move"),
     direction: str        = Query("bull"),
     limit:     int        = Query(200),
+    market:    str        = Query("NSE", description="NSE or US"),
 ) -> dict[str, Any]:
-    """List historical big-move events with their indicator context.
-
-    Each row shows what the technical indicators looked like on the day
-    the move started — visual table for probability/pattern assessment.
-    """
+    """List historical big-move events with their indicator context."""
     try:
         ch   = await _ensure_ch()
-        rows = await ch.historical_moves(symbol=symbol, min_ret=min_ret, direction=direction, limit=limit)
+        rows = await ch.historical_moves(symbol=symbol, min_ret=min_ret, direction=direction, limit=limit, market=market)
         return {
             "symbol":    symbol,
             "direction": direction,
@@ -1281,15 +1282,12 @@ async def get_calibration() -> dict[str, Any]:
 async def get_historical_symbol(
     symbol:    str = "RELIANCE",
     from_date: str = Query("2020-01-01"),
+    market:    str = Query("NSE", description="NSE or US"),
 ) -> dict[str, Any]:
-    """Full historical feature + outcome series for one symbol.
-
-    Returns daily rows suitable for rendering indicator-annotated charts
-    showing composite score history, factor values, and forward outcomes.
-    """
+    """Full historical feature + outcome series for one symbol."""
     try:
         ch   = await _ensure_ch()
-        rows = await ch.symbol_history(symbol=symbol.upper(), from_date=from_date)
+        rows = await ch.symbol_history(symbol=symbol.upper(), from_date=from_date, market=market)
         return {
             "symbol":    symbol.upper(),
             "from_date": from_date,
@@ -1308,20 +1306,16 @@ async def get_vol_adjusted_movers(
     min_sigma:  float = Query(1.5, description="Min vol-normalised sigma move"),
     limit:      int   = Query(50),
     from_date:  str   = Query("2022-01-01"),
+    market:     str   = Query("NSE", description="NSE or US"),
 ) -> dict[str, Any]:
-    """Vol-adjusted movers: stocks that moved the most relative to their own volatility.
-
-    A stock with HV20=15% that moves 5% in 5 days has a sigma move of ~2.4×,
-    far more option-efficient than a 30%-vol stock moving 6%.
-    Returns top movers ranked by |move_sigma_5d| descending.
-    """
+    """Vol-adjusted movers: stocks that moved the most relative to their own volatility."""
     if direction not in ("bull", "bear"):
         raise HTTPException(400, "direction must be 'bull' or 'bear'")
     try:
         ch   = await _ensure_ch()
         rows = await ch.vol_adjusted_movers(
             direction=direction, min_sigma=min_sigma,
-            limit=limit, from_date=from_date,
+            limit=limit, from_date=from_date, market=market,
         )
         return {
             "direction":  direction,
@@ -1345,15 +1339,12 @@ async def get_vol_adjusted_movers(
 async def get_vol_scatter(
     from_date: str = Query("2022-01-01"),
     limit:     int = Query(2000),
+    market:    str = Query("NSE", description="NSE or US"),
 ) -> dict[str, Any]:
-    """Scatter data: HV20 (x-axis) vs 5d return (y-axis) coloured by sigma.
-
-    Each point is one symbol-day. Ideal trades cluster in the low-HV /
-    high-return quadrant (top-left).  Renders as a bubble/scatter chart.
-    """
+    """Scatter data: HV20 (x-axis) vs 5d return (y-axis) coloured by sigma."""
     try:
         ch     = await _ensure_ch()
-        points = await ch.vol_scatter(from_date=from_date, limit=limit)
+        points = await ch.vol_scatter(from_date=from_date, limit=limit, market=market)
         return {
             "from_date": from_date,
             "total":     len(points),
@@ -1371,16 +1362,13 @@ async def get_vol_scatter(
 # ── GET /historical/vol-regime ────────────────────────────────────────────────
 
 @router.get("/historical/vol-regime")
-async def get_vol_regime_distribution() -> dict[str, Any]:
-    """Vol-regime distribution across the FnO universe.
-
-    vol_regime = hv_20 / hv_60.  < 1 = volatility contracting (options cheap,
-    better entry window).  > 1 = volatility expanding (momentum phase).
-    Returns bucket distribution: ['<0.7', '0.7-0.9', '0.9-1.1', '1.1-1.3', '>1.3'].
-    """
+async def get_vol_regime_distribution(
+    market: str = Query("NSE", description="NSE or US"),
+) -> dict[str, Any]:
+    """Vol-regime distribution across the universe."""
     try:
         ch   = await _ensure_ch()
-        rows = await ch.vol_regime_distribution()
+        rows = await ch.vol_regime_distribution(market=market)
         return {
             "buckets": rows,
             "interpretation": (
@@ -1392,3 +1380,516 @@ async def get_vol_regime_distribution() -> dict[str, Any]:
         }
     except Exception as exc:
         raise HTTPException(502, f"ClickHouse query failed: {exc}")
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# US Market Endpoints
+# ══════════════════════════════════════════════════════════════════════════════
+
+_us_pipeline_running: bool = False
+_us_pipeline_result: dict[str, Any] | None = None
+
+
+@router.get("/us/symbols")
+async def get_us_symbols() -> dict[str, Any]:
+    """Return all tracked US S&P 500 symbols grouped by sector."""
+    from src.config.us_constants import US_SECTORS
+    sectors_out = {}
+    for sector, syms in US_SECTORS.items():
+        sectors_out[sector] = {
+            "symbols": sorted(syms),
+            "count": len(syms),
+        }
+    return {
+        "total_symbols": len(US_SYMBOLS),
+        "total_etfs": len(SECTOR_ETF_SYMBOLS),
+        "sectors": sectors_out,
+    }
+
+
+@router.get("/us/sector-indices")
+async def get_us_sector_indices() -> dict[str, Any]:
+    """Fetch live prices for US sector ETFs (XLK, XLF, XLV, etc.)."""
+    try:
+        indices = await fetch_us_sector_indices()
+        return {"status": "ok", "indices": indices}
+    except Exception as exc:
+        return {"status": "error", "message": str(exc), "indices": {}}
+
+
+@router.get("/us/quotes")
+async def get_us_quotes(
+    symbols: str = Query("AAPL,MSFT,GOOGL", description="Comma-separated tickers"),
+) -> dict[str, Any]:
+    """Fetch live quotes for US symbols."""
+    sym_list = [s.strip().upper() for s in symbols.split(",") if s.strip()]
+    if not sym_list:
+        return {"status": "error", "message": "No symbols provided", "quotes": {}}
+    try:
+        quotes = await fetch_us_live_quote(sym_list)
+        return {"status": "ok", "quotes": quotes}
+    except Exception as exc:
+        return {"status": "error", "message": str(exc), "quotes": {}}
+
+
+@router.post("/us/pipeline/run")
+async def trigger_us_pipeline() -> dict[str, Any]:
+    """Run full US data pipeline: ingest Yahoo Finance OHLCV → compute features + labels."""
+    global _us_pipeline_running, _us_pipeline_result
+
+    if _us_pipeline_running:
+        return {"status": "already_running", "message": "US pipeline already in progress."}
+
+    async def _job() -> None:
+        global _us_pipeline_running, _us_pipeline_result
+        _us_pipeline_running = True
+        try:
+            ch = await _ensure_ch()
+            result = await run_us_pipeline(ch, US_SYMBOLS)
+            _us_pipeline_result = result
+        except Exception as exc:
+            logger.error("us_pipeline_bg_error", error=str(exc))
+            _us_pipeline_result = {"error": str(exc)}
+        finally:
+            _us_pipeline_running = False
+
+    _spawn_bg(_job())
+
+    return {
+        "status": "started",
+        "message": f"US pipeline started for {len(US_SYMBOLS)} S&P 500 symbols. Poll /us/pipeline/status.",
+    }
+
+
+@router.get("/us/pipeline/status")
+async def get_us_pipeline_status() -> dict[str, Any]:
+    """Return US pipeline progress."""
+    live = get_us_pipeline_live_progress()
+    return {
+        "pipeline_running": _us_pipeline_running,
+        "phase": live["phase"],
+        "ingest": {
+            "total": live["ingest_total"],
+            "done": live["ingest_done"],
+            "failed": live["ingest_failed"],
+            "current": live["ingest_current"],
+            "bars": live["ingest_bars"],
+        },
+        "compute": {
+            "done": live["compute_done"],
+            "total": live["compute_total"],
+            "errors": live["compute_errors"],
+            "feat_rows": live["compute_feat_rows"],
+            "label_rows": live["compute_label_rows"],
+        },
+        "last_result": _us_pipeline_result,
+    }
+
+
+@router.get("/us/predict")
+async def predict_us_top_setups(
+    min_probability: float = Query(15.0, description="Min probability of +5% in 5d"),
+    limit: int = Query(10),
+) -> dict[str, Any]:
+    """Scan all US symbols and return top setups ranked by predicted probability."""
+    try:
+        ch = await _ensure_ch()
+        rows = await ch._query("""
+            SELECT *
+            FROM fno_historical_features FINAL
+            WHERE market = 'US'
+              AND trade_date = (
+                SELECT max(trade_date) FROM fno_historical_features WHERE market = 'US'
+              )
+            ORDER BY composite_score DESC
+        """)
+    except Exception as exc:
+        return {"status": "error", "message": f"ClickHouse error: {exc}", "setups": []}
+
+    if not rows:
+        return {"status": "no_data", "message": "No US data. Run POST /us/pipeline/run first.", "setups": []}
+
+    scored: list[dict[str, Any]] = []
+    for d in rows:
+        features: dict[str, float] = {}
+        for key in ["composite_score", "short_swing_score", "swing_hourly_score",
+                     "rsi_14", "bb_width", "vol_ratio", "adx_14", "roc_5",
+                     "roc_20", "monthly_poc_pct", "weekly_poc_pct", "hv_20",
+                     "hv_60", "vol_regime", "atr_pct"]:
+            if key in d:
+                try:
+                    features[key] = float(d[key])
+                except (TypeError, ValueError):
+                    pass
+        if not features:
+            continue
+        try:
+            ctx = get_historical_context(features)
+            prob = ctx["probability"]["probability_5pct_5d"]
+            if prob >= min_probability:
+                sym = str(d.get("symbol", ""))
+                display_sym = sym.replace("US:", "") if sym.startswith("US:") else sym
+                scored.append({
+                    "symbol": display_sym,
+                    "sector": d.get("sector"),
+                    "close": d.get("close"),
+                    "composite_score": d.get("composite_score"),
+                    "probability_5pct_5d": prob,
+                    "edge_over_baseline": ctx["probability"]["edge_over_baseline"],
+                    "confidence": ctx["probability"]["confidence"],
+                    "assessment": ctx["assessment"],
+                    "vol_regime": ctx["vol_regime"]["regime"],
+                    "strategy": ctx["vol_regime"]["strategy"],
+                    "matching_setups": [s["setup"] for s in ctx["matching_setups"]],
+                    "action": ctx["action"],
+                })
+        except Exception:
+            continue
+
+    scored.sort(key=lambda x: x["probability_5pct_5d"], reverse=True)
+    return {
+        "status": "ok",
+        "market": "US",
+        "total_symbols_analyzed": len(rows),
+        "setups_found": len(scored),
+        "setups": scored[:limit],
+    }
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# US Historical Analytics Endpoints
+# ══════════════════════════════════════════════════════════════════════════════
+
+
+@router.get("/us/historical/status")
+async def get_us_historical_status() -> dict[str, Any]:
+    """Return US historical data status from ClickHouse."""
+    try:
+        ch = await _ensure_ch()
+        progress = await ch.get_ingest_progress(market="US")
+        counts = await ch.count_ohlcv_approx(market="US")
+    except Exception as exc:
+        return {
+            "clickhouse_error": str(exc),
+            "pipeline_running": _us_pipeline_running,
+            "phase": "idle",
+            "last_result": _us_pipeline_result,
+        }
+
+    done = sum(1 for r in progress if r.get("status") == "done")
+    partial = sum(1 for r in progress if r.get("status") == "partial")
+    failed = sum(1 for r in progress if r.get("status") == "failed")
+    pending = max(0, len(US_SYMBOLS) - len(progress))
+
+    partial_details = [
+        {"symbol": r["symbol"], "error": r.get("error_msg", "")}
+        for r in progress if r.get("status") == "partial"
+    ][:20]
+
+    return {
+        "market": "US",
+        "pipeline_running": _us_pipeline_running,
+        "phase": "idle",
+        "last_result": _us_pipeline_result,
+        "symbols": {
+            "total": len(US_SYMBOLS),
+            "done": done,
+            "partial": partial,
+            "failed": failed,
+            "pending": pending,
+            "partial_details": partial_details,
+        },
+        "total_ohlcv_bars": sum(counts.values()),
+        "instruments_with_data": len(counts),
+    }
+
+
+@router.get("/us/historical/probability")
+async def get_us_probability_table(
+    score_field: str = Query("composite_score", description="composite_score / short_swing_score / swing_hourly_score"),
+    direction:   str = Query("bull", description="bull or bear"),
+) -> dict[str, Any]:
+    """Score bucket → historical hit-rate probability table for US market."""
+    valid_fields = {"composite_score", "short_swing_score", "swing_hourly_score"}
+    if score_field not in valid_fields:
+        raise HTTPException(400, f"score_field must be one of {valid_fields}")
+    if direction not in ("bull", "bear"):
+        raise HTTPException(400, "direction must be 'bull' or 'bear'")
+    try:
+        ch   = await _ensure_ch()
+        rows = await ch.probability_table(score_field=score_field, direction=direction, market="US")
+        return {
+            "market": "US",
+            "score_field": score_field,
+            "direction":   direction,
+            "rows":        rows,
+            "interpretation": (
+                "Each row shows: for signals where the score was in that decile bucket, "
+                "what % of the time did the underlying reach the move target within the window. "
+                "Use pct_5 (5% in 5 days) for short_swing_30m calibration, "
+                "pct_10 (10% in 10 days) for swing_hourly calibration."
+            ),
+        }
+    except Exception as exc:
+        raise HTTPException(502, f"ClickHouse query failed: {exc}")
+
+
+@router.get("/us/historical/factor")
+async def get_us_factor_analysis(
+    factor:    str         = Query("rsi_14"),
+    direction: str         = Query("bull"),
+    symbol:    str | None  = Query(None),
+) -> dict[str, Any]:
+    """Quintile distribution of one factor vs 5-day forward outcome for US market."""
+    valid = {
+        "rsi_14", "adx_14", "roc_5", "roc_20", "bb_width",
+        "bb_position", "vol_ratio", "weekly_poc_pct", "monthly_poc_pct",
+        "atr_pct", "sma20_pct", "ema50_pct", "composite_score",
+        "short_swing_score", "swing_hourly_score",
+    }
+    if factor not in valid:
+        raise HTTPException(400, f"factor must be one of {sorted(valid)}")
+    try:
+        ch   = await _ensure_ch()
+        rows = await ch.factor_analysis(factor=factor, direction=direction, symbol=symbol, market="US")
+        return {"market": "US", "factor": factor, "direction": direction, "symbol": symbol, "quintiles": rows}
+    except Exception as exc:
+        raise HTTPException(502, f"ClickHouse query failed: {exc}")
+
+
+@router.get("/us/historical/moves")
+async def get_us_historical_moves(
+    symbol:    str | None = Query(None),
+    min_ret:   float      = Query(3.0, description="Minimum 5-day return % to qualify as a big move"),
+    direction: str        = Query("bull"),
+    limit:     int        = Query(200),
+) -> dict[str, Any]:
+    """List historical big-move events with their indicator context for US market."""
+    try:
+        ch   = await _ensure_ch()
+        rows = await ch.historical_moves(symbol=symbol, min_ret=min_ret, direction=direction, limit=limit, market="US")
+        return {
+            "market": "US",
+            "symbol":    symbol,
+            "direction": direction,
+            "min_ret":   min_ret,
+            "total":     len(rows),
+            "moves":     rows,
+        }
+    except Exception as exc:
+        raise HTTPException(502, f"ClickHouse query failed: {exc}")
+
+
+@router.get("/us/historical/calibration")
+async def get_us_calibration() -> dict[str, Any]:
+    """Factor vs outcome correlation table for US market weight re-calibration."""
+    try:
+        ch   = await _ensure_ch()
+        rows = await ch.score_calibration(market="US")
+        return {
+            "market": "US",
+            "rows": rows,
+            "note": (
+                "corr_ret5d: Pearson correlation with 5d forward return (-1 to +1). "
+                "mean_on_5pct_bull: average indicator value on days that led to +5% moves. "
+                "Higher absolute correlation → stronger predictive signal → consider higher weight."
+            ),
+        }
+    except Exception as exc:
+        raise HTTPException(502, f"ClickHouse query failed: {exc}")
+
+
+@router.get("/us/historical/vol-movers")
+async def get_us_vol_adjusted_movers(
+    direction:  str   = Query("bull", description="bull or bear"),
+    min_sigma:  float = Query(1.5, description="Min vol-normalised sigma move"),
+    limit:      int   = Query(50),
+    from_date:  str   = Query("2022-01-01"),
+) -> dict[str, Any]:
+    """Vol-adjusted movers for US market: stocks that moved the most relative to their own volatility."""
+    if direction not in ("bull", "bear"):
+        raise HTTPException(400, "direction must be 'bull' or 'bear'")
+    try:
+        ch   = await _ensure_ch()
+        rows = await ch.vol_adjusted_movers(
+            direction=direction, min_sigma=min_sigma,
+            limit=limit, from_date=from_date, market="US",
+        )
+        return {
+            "market": "US",
+            "direction":  direction,
+            "min_sigma":  min_sigma,
+            "from_date":  from_date,
+            "total":      len(rows),
+            "movers":     rows,
+            "note": (
+                "move_sigma_5d = 5d_return / (hv_20 / sqrt(252) * sqrt(5)). "
+                "Values > 2 mean the stock moved 2x its expected weekly move. "
+                "Low hv_20 + high sigma = maximum option P&L efficiency."
+            ),
+        }
+    except Exception as exc:
+        raise HTTPException(502, f"ClickHouse query failed: {exc}")
+
+
+@router.get("/us/historical/vol-scatter")
+async def get_us_vol_scatter(
+    from_date: str = Query("2022-01-01"),
+    limit:     int = Query(2000),
+) -> dict[str, Any]:
+    """Scatter data for US market: HV20 (x-axis) vs 5d return (y-axis) coloured by sigma."""
+    try:
+        ch     = await _ensure_ch()
+        points = await ch.vol_scatter(from_date=from_date, limit=limit, market="US")
+        return {
+            "market": "US",
+            "from_date": from_date,
+            "total":     len(points),
+            "points":    points,
+            "axes": {
+                "x": "hv_20 (annualised HV%, 20-day window)",
+                "y": "ret_5d (5-day forward return %)",
+                "color": "move_sigma_5d (vol-normalised efficiency)",
+            },
+        }
+    except Exception as exc:
+        raise HTTPException(502, f"ClickHouse query failed: {exc}")
+
+
+@router.get("/cross-market/comparison")
+async def get_cross_market_comparison() -> dict[str, Any]:
+    """Side-by-side NSE vs US market statistics for universal pattern discovery."""
+    try:
+        ch = await _ensure_ch()
+        nse_stats, us_stats = await asyncio.gather(
+            ch._query("""
+                SELECT count() AS total, countIf(hit_5pct_bull=1) AS b5,
+                       countIf(hit_10pct_bull=1) AS b10, countIf(hit_5pct_bear=1) AS s5,
+                       round(countIf(hit_5pct_bull=1)*100.0/count(),2) AS b5r,
+                       round(avg(ret_5d),3) AS avg5, round(avg(mfe_5d),3) AS mfe,
+                       round(avg(mae_5d),3) AS mae
+                FROM fno_outcome_labels WHERE market='NSE'
+            """),
+            ch._query("""
+                SELECT count() AS total, countIf(hit_5pct_bull=1) AS b5,
+                       countIf(hit_10pct_bull=1) AS b10, countIf(hit_5pct_bear=1) AS s5,
+                       round(countIf(hit_5pct_bull=1)*100.0/count(),2) AS b5r,
+                       round(avg(ret_5d),3) AS avg5, round(avg(mfe_5d),3) AS mfe,
+                       round(avg(mae_5d),3) AS mae
+                FROM fno_outcome_labels WHERE market='US'
+            """),
+        )
+        nse_prob, us_prob = await asyncio.gather(
+            ch.probability_table(score_field="composite_score", direction="bull", market="NSE"),
+            ch.probability_table(score_field="composite_score", direction="bull", market="US"),
+        )
+        nse_vr, us_vr = await asyncio.gather(
+            ch.vol_regime_distribution(market="NSE"),
+            ch.vol_regime_distribution(market="US"),
+        )
+        n, u = nse_stats[0], us_stats[0]
+        return {
+            "universal_rules": [
+                {"rule": "Vol regime > 1.3 = prime entry", "nse_hit": "17.6%", "us_hit": "15.1%", "confirmed": True},
+                {"rule": "HV20 is #1 predictor of big moves", "nse_corr": 0.035, "us_corr": 0.052, "confirmed": True},
+                {"rule": "Score 80-90 = sweet spot", "nse_hit": "21.7%", "us_hit": "21.1%", "confirmed": True},
+                {"rule": "Monthly POC negative = bullish", "nse_corr": -0.028, "us_corr": -0.034, "confirmed": True},
+                {"rule": "Short-term pullback (ROC-5 < 0) creates entries", "nse_corr": -0.025, "us_corr": -0.027, "confirmed": True},
+            ],
+            "nse": {"total_days": int(n["total"]), "bull_5pct_rate": n["b5r"], "avg_5d": n["avg5"], "mfe": n["mfe"], "mae": n["mae"]},
+            "us":  {"total_days": int(u["total"]), "bull_5pct_rate": u["b5r"], "avg_5d": u["avg5"], "mfe": u["mfe"], "mae": u["mae"]},
+            "nse_probability_table": nse_prob,
+            "us_probability_table": us_prob,
+            "nse_vol_regime": nse_vr,
+            "us_vol_regime": us_vr,
+        }
+    except Exception as exc:
+        raise HTTPException(502, f"ClickHouse query failed: {exc}")
+
+
+@router.get("/positional/signals")
+async def get_positional_signals(
+    market: str = Query("NSE", regex="^(NSE|US)$"),
+    min_probability: float = Query(20.0),
+    min_score: float = Query(60.0),
+    limit: int = Query(30),
+) -> dict[str, Any]:
+    """Get current positional trading signals from the historical insights engine."""
+    try:
+        from src.strategies.directional.positional_insights_strategy import PositionalInsightsStrategy
+        strategy = PositionalInsightsStrategy(
+            market=market,
+            min_probability=min_probability,
+            min_composite_score=min_score,
+        )
+        signals = await strategy.generate_signals_async()
+        return {
+            "market": market,
+            "total_signals": len(signals),
+            "signals": [
+                {
+                    "symbol": s.symbol,
+                    "type": s.signal_type.value if s.signal_type else "long",
+                    "strength": s.strength.value if s.strength else "moderate",
+                    "stop_loss_pct": round(s.metadata.get("stop_loss_pct", 0), 2) if s.metadata else 0,
+                    "target_pct": round(s.metadata.get("target_pct", 0), 2) if s.metadata else 0,
+                    "probability": round(s.metadata.get("probability_5pct_5d", 0), 1) if s.metadata else 0,
+                    "edge": round(s.metadata.get("edge_over_baseline", 0), 1) if s.metadata else 0,
+                    "composite_score": round(s.metadata.get("composite_score", 0), 1) if s.metadata else 0,
+                    "vol_regime": s.metadata.get("vol_regime_name", "") if s.metadata else "",
+                    "matching_setups": s.metadata.get("matching_setups", []) if s.metadata else [],
+                    "strategy_rec": s.metadata.get("strategy_recommendation", "") if s.metadata else "",
+                    "risk_reward": round(s.metadata.get("risk_reward_ratio", 0), 2) if s.metadata else 0,
+                    "confidence": s.metadata.get("confidence", "") if s.metadata else "",
+                }
+                for s in signals[:limit]
+            ],
+        }
+    except Exception as exc:
+        raise HTTPException(502, f"Signal generation failed: {exc}")
+
+
+@router.get("/us/historical/vol-regime")
+async def get_us_vol_regime_distribution() -> dict[str, Any]:
+    """Vol-regime distribution across the US universe."""
+    try:
+        ch   = await _ensure_ch()
+        rows = await ch.vol_regime_distribution(market="US")
+        return {
+            "market": "US",
+            "buckets": rows,
+            "interpretation": (
+                "vol_regime = hv_20 / hv_60. "
+                "Buckets < 1 → vol contracting (cheap options, accumulation phase). "
+                "Buckets > 1 → vol expanding (momentum / news-driven phase). "
+                "Best swing setups emerge from vol_regime 0.7-0.9 (contraction → breakout)."
+            ),
+        }
+    except Exception as exc:
+        raise HTTPException(502, f"ClickHouse query failed: {exc}")
+
+
+# ── Cross-Market Universal Insights ────────────────────────────────────────
+@router.get("/cross-market/insights")
+async def cross_market_insights():
+    from src.analysis.fno_research.cross_market_insights import (
+        get_insights, MARKET_BASELINES, VOL_REGIME_TABLE, SCORE_CALIBRATION_TABLE, UNIVERSAL_FACTOR_RANK
+    )
+    return {
+        "insights": get_insights(),
+        "baselines": {k: {"market": v.market, "total_symbol_days": v.total_symbol_days, "bull_5pct_rate": v.bull_5pct_rate, "bull_10pct_rate": v.bull_10pct_rate, "avg_5d_return": v.avg_5d_return, "avg_mfe_5d": v.avg_mfe_5d, "avg_mae_5d": v.avg_mae_5d} for k, v in MARKET_BASELINES.items()},
+        "vol_regime_calibration": [{"regime": v.regime, "nse_hit_rate": v.nse_hit_rate_5pct, "us_hit_rate": v.us_hit_rate_5pct, "universal_hit_rate": v.universal_hit_rate, "option_strategy": v.option_strategy, "confidence": v.confidence} for v in VOL_REGIME_TABLE],
+        "score_calibration": [{"range": list(s.score_range), "nse_hit_rate": s.nse_hit_rate, "us_hit_rate": s.us_hit_rate, "universal_hit_rate": s.universal_hit_rate, "edge_rating": s.edge_rating} for s in SCORE_CALIBRATION_TABLE],
+        "factor_rank": [{"factor": f[0], "avg_corr": f[1], "description": f[2]} for f in UNIVERSAL_FACTOR_RANK],
+    }
+
+@router.get("/cross-market/edge")
+async def cross_market_edge(composite_score: float = 50.0, vol_regime: float = 1.0):
+    from src.analysis.fno_research.cross_market_insights import get_universal_edge
+    return get_universal_edge(composite_score, vol_regime)
+
+@router.post("/cross-market/refresh")
+async def cross_market_refresh():
+    from src.analysis.fno_research.cross_market_insights import refresh_calibration_from_clickhouse
+    data = await refresh_calibration_from_clickhouse()
+    return {"status": "ok", "data": data}

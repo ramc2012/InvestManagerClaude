@@ -1826,3 +1826,47 @@ async def notify_fractal_scan_telegram() -> Dict[str, Any]:
         "delivered_messages": delivered,
         "date": payload.get("date"),
     }
+
+
+# ── Positional Trading Endpoints ─────────────────────────────────────
+
+
+@router.get("/positional/status")
+async def get_positional_status() -> Dict[str, Any]:
+    """Return positional trading statistics (win-rate, PnL, counts, etc.)."""
+    agent = get_trading_agent()
+    return agent.get_positional_stats()
+
+
+@router.get("/positional/positions")
+async def get_positional_positions() -> List[Dict[str, Any]]:
+    """Return current open positional positions."""
+    agent = get_trading_agent()
+    stats = agent.get_positional_stats()
+    return stats.get("open_positions", [])
+
+
+@router.get("/positional/trades")
+async def get_positional_trades(
+    market: Optional[str] = None,
+    limit: int = 50,
+    offset: int = 0,
+) -> List[Dict[str, Any]]:
+    """Return closed positional trades history with optional market filter and pagination."""
+    agent = get_trading_agent()
+    stats = agent.get_positional_stats()
+    trades: list = stats.get("closed_trades", [])
+
+    if market:
+        market_upper = market.upper()
+        trades = [t for t in trades if t.get("market", "").upper() == market_upper]
+
+    return trades[offset : offset + limit]
+
+
+@router.post("/positional/scan")
+async def trigger_positional_scan() -> Dict[str, Any]:
+    """Manually trigger a positional insights scan and return updated stats."""
+    agent = get_trading_agent()
+    await agent._run_positional_scan()
+    return agent.get_positional_stats()
