@@ -192,23 +192,23 @@ class PositionalInsightsStrategy(BaseStrategy):
     def generate_signals(self, data: pd.DataFrame) -> list[Signal]:
         """Synchronous entry point required by BaseStrategy.
 
-        Delegates to the async implementation.  If an event loop is already
-        running (e.g. inside FastAPI), the caller should use
-        ``generate_signals_async`` directly instead.
+        Delegates to the async implementation.  Works both inside and outside
+        of an existing async event loop by using a background thread when
+        necessary.
         """
+        import concurrent.futures
+
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             loop = None
 
         if loop and loop.is_running():
-            # We are inside an async context — cannot use asyncio.run().
-            # Return empty and log a warning; callers should use the async API.
-            logger.warning(
-                "positional_insights_sync_in_async",
-                hint="Use generate_signals_async() when inside an async context.",
-            )
-            return []
+            # We are inside an async context — bridge via a thread that runs
+            # its own event loop so we don't block the caller's loop.
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                future = pool.submit(asyncio.run, self.generate_signals_async(data))
+                return future.result(timeout=30)
 
         return asyncio.run(self.generate_signals_async(data))
 

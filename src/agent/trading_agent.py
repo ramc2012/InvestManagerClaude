@@ -119,6 +119,7 @@ class AgentConfig:
             "Supertrend_Breakout",
             "MP_OrderFlow_Breakout",
             "Fractal_Profile_Breakout",
+            "Positional_Insights",
         ]
     )
     scan_interval_seconds: int = 30
@@ -1342,10 +1343,18 @@ class TradingAgent:
                         and sig_meta.get("daily_alignment") is True
                         and float(sig_meta.get("conviction_score", 0) or 0) >= 72
                     )
-                    if _fractal_htf_bypass:
+                    # NSE equities trade on short timeframes where HTF
+                    # (daily/hourly EMA) confirmation is counter-productive —
+                    # it suppresses valid intraday and swing setups.
+                    _nse_htf_bypass = symbol_market == "NSE"
+
+                    if _fractal_htf_bypass or _nse_htf_bypass:
                         confirmed = True
                         reference_meta = {
-                            "bypassed": "fractal_daily_alignment",
+                            "bypassed": (
+                                "fractal_daily_alignment" if _fractal_htf_bypass
+                                else "nse_equity_short_tf"
+                            ),
                             "conviction_score": sig_meta.get("conviction_score"),
                             "bullish_votes": 0,
                             "bearish_votes": 0,
@@ -1638,10 +1647,23 @@ class TradingAgent:
         if exploratory_signal is None:
             return
 
-        confirmed, reference_meta = await self._confirm_reference_timeframes(
-            symbol=symbol,
-            signal_type=exploratory_signal.signal_type,
-        )
+        # NSE equities bypass HTF confirmation entirely (short-TF trading).
+        _explore_market = self._symbol_market(symbol)
+        if _explore_market == "NSE":
+            confirmed = True
+            reference_meta = {
+                "bypassed": "nse_equity_short_tf",
+                "bootstrap_override": True,
+                "bullish_votes": 0,
+                "bearish_votes": 0,
+                "dominant_trend": "neutral",
+                "confidence_pct": 0.0,
+            }
+        else:
+            confirmed, reference_meta = await self._confirm_reference_timeframes(
+                symbol=symbol,
+                signal_type=exploratory_signal.signal_type,
+            )
         if not confirmed:
             # If higher-timeframe data is missing, allow exploratory trade
             # during bootstrap using execution-timeframe momentum only.
@@ -2340,8 +2362,12 @@ class TradingAgent:
 
         # Risk validation (after sizing so actual exposure is validated)
         effective_max_position_size_inr = effective_max_position_size * float(market_allocation["fx_to_inr"])
+        # Use the market's own allocated capital (in INR) as denominator so
+        # concentration limits are meaningful per-market instead of being
+        # dwarfed by cross-market total capital (which made NSE ~0.15%).
+        market_capital_inr = max(float(market_allocation["allocated_capital_inr"]), 1.0)
         effective_concentration_pct_total = (
-            effective_max_position_size_inr / max(self.total_allocated_capital_inr(), 1.0)
+            effective_max_position_size_inr / market_capital_inr
         )
         market_open_positions = self._market_open_position_count(execution_market)
         position_would_increase_count = self.position_manager.get_position(execution_symbol) is None
@@ -2350,6 +2376,7 @@ class TradingAgent:
             max_risk_per_trade_pct=effective_max_risk_per_trade_pct,
             max_open_positions=effective_max_open_positions,
             max_concentration_pct=effective_concentration_pct_total,
+            capital=market_capital_inr,
         ):
             validation = self.risk_manager.validate_trade(
                 symbol=execution_symbol,
@@ -3701,6 +3728,7 @@ class TradingAgent:
         max_risk_per_trade_pct: float,
         max_open_positions: int,
         max_concentration_pct: float,
+        capital: float | None = None,
     ):
         cfg = self.risk_manager.config
         snapshot = (
@@ -3708,11 +3736,14 @@ class TradingAgent:
             cfg.max_risk_per_trade_pct,
             cfg.max_open_positions,
             cfg.max_concentration_pct,
+            cfg.capital,
         )
         cfg.max_position_size = max(float(max_position_size), 1.0)
         cfg.max_risk_per_trade_pct = max(float(max_risk_per_trade_pct), 0.0001)
         cfg.max_open_positions = max(int(max_open_positions), 1)
         cfg.max_concentration_pct = min(max(float(max_concentration_pct), 0.01), 1.0)
+        if capital is not None:
+            cfg.capital = max(float(capital), 1.0)
         try:
             yield
         finally:
@@ -3721,6 +3752,7 @@ class TradingAgent:
                 cfg.max_risk_per_trade_pct,
                 cfg.max_open_positions,
                 cfg.max_concentration_pct,
+                cfg.capital,
             ) = snapshot
 
     async def _resolve_option_contract(

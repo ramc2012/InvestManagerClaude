@@ -494,8 +494,9 @@ class SymbolActor:
                 }
             )
         df = pd.DataFrame(rows)
-        if not df.empty and "timestamp" in df.columns:
-            df = df.set_index("timestamp")
+        # Keep 'timestamp' as a regular column so strategies that access
+        # data["timestamp"] (e.g. Supertrend, EMA_Crossover) don't crash
+        # with a KeyError.  Previously this was set as the index.
         return df
 
     # ------------------------------------------------------------------
